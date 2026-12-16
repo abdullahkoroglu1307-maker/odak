@@ -53,7 +53,10 @@ class BlockActivity : Activity() {
                         Toast.makeText(this, "Şifre yanlış", Toast.LENGTH_SHORT).show()
                     }
                 }, 12, u)
-                root.put(u.link("Uygulamaya dön") { openMain() }, 8, u)
+                root.put(u.link("Veli girişi: telefonu serbest bırak", C.LIME) {
+                    Auth.parent(this, u) { Auth.freePhone(this); finish() }
+                }, 4, u)
+                root.put(u.link("Uygulamaya dön") { openMain() }, 4, u)
             }
             "bakiye" -> {
                 val debt = if (Store.balanceSec < 0L) " eFootball ek süresinden ${Store.balanceText()} borcun var, sonraki kazancından düşülecek." else ""
@@ -77,6 +80,9 @@ class BlockActivity : Activity() {
                 val note = u.text("Bugün $esc kaçış denemesi · velin raporda görecek", 12, C.MUTED)
                 note.gravity = Gravity.CENTER
                 root.put(note, 10, u)
+                root.put(u.link("Veli girişi: telefonu serbest bırak", C.LIME) {
+                    Auth.parent(this, u) { Auth.freePhone(this); finish() }
+                }, 4, u)
             }
         }
         setContentView(root)

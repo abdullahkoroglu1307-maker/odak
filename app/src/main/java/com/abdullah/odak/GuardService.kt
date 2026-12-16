@@ -1,9 +1,12 @@
 package com.abdullah.odak
 
 import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
@@ -38,9 +41,25 @@ class GuardService : AccessibilityService() {
         }
     }
 
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            Store.init(c)
+            if (Store.parentFree) {
+                Store.parentFree = false
+                Store.log("Ekran kapandı, veli serbest modu bitti")
+            }
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         Store.init(this)
+        try {
+            val f = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOff, f, Context.RECEIVER_NOT_EXPORTED)
+            else registerReceiver(screenOff, f)
+        } catch (e: Exception) {
+        }
         h.removeCallbacks(syncTick)
         h.post(syncTick)
         homes = launchers()
@@ -61,6 +80,12 @@ class GuardService : AccessibilityService() {
         }
         if (pkg in IGNORE || pkg.contains("inputmethod") || pkg.contains("honeyboard") || pkg.contains("keyboard")) return
         if (pkg != funPkg) stopFun()
+
+        // Veli serbest modu: ekran kapanana kadar hiçbir şey engellenmez, süre düşülmez
+        if (Store.parentFree) {
+            stopFun()
+            return
+        }
 
         val now = System.currentTimeMillis()
 
@@ -175,6 +200,11 @@ class GuardService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        try { unregisterReceiver(screenOff) } catch (e: Exception) {}
+        super.onDestroy()
+    }
 
     override fun onUnbind(intent: Intent?): Boolean {
         Store.init(this)

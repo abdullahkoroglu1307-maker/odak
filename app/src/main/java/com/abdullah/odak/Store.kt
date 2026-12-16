@@ -74,7 +74,7 @@ object Store {
     /** Sadece bu cihazda kalan ayarlar; geri kalan her şey bilgisayarla eşitlenir. */
     private val LOCAL = setOf(
         "setup", "fun", "allow", "setUntil", "guardOff", "sync_url", "sync_key",
-        "sync_q", "sync_last", "sync_err", "pc_seen_local"
+        "sync_q", "sync_last", "sync_err", "pc_seen_local", "bio", "pfree", "pfreeAt"
     )
 
     fun isShared(k: String): Boolean = k !in LOCAL
@@ -118,6 +118,19 @@ object Store {
             Sync.enqueue(JSONObject().put("t", "set").put("k", k).put("y", y).put("v", v.toString()))
         }
     }
+
+    // Veli ayarları (yerel)
+    var bioOn: Boolean
+        get() = p.getBoolean("bio", false)
+        set(v) = p.edit().putBoolean("bio", v).apply()
+
+    /** Veli serbest modu: ekran kapanana kadar kilit yok. En fazla 2 saat. */
+    var parentFree: Boolean
+        get() = p.getBoolean("pfree", false) && System.currentTimeMillis() - parentFreeAt < 2 * 3600_000L
+        set(v) = p.edit().putBoolean("pfree", v).apply()
+    var parentFreeAt: Long
+        get() = p.getLong("pfreeAt", 0L)
+        set(v) = p.edit().putLong("pfreeAt", v).apply()
 
     // Eşitleme ayarları (yerel)
     var syncUrl: String

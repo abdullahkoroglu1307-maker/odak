@@ -80,7 +80,7 @@ class MainActivity : Activity() {
             show(if (Store.lockActive()) "focus" else "finished"); return
         }
         if (screen in setOf("setup", "guardoff", "focus", "finished")) screen = "home"
-        if (screen == "parent" && !parentOk) screen = "home"
+        if ((screen == "parent" || screen == "plan") && !parentOk) screen = "home"
         show(screen)
     }
 
@@ -98,6 +98,7 @@ class MainActivity : Activity() {
             "rewards" -> rewardsScreen()
             "parent" -> parentScreen()
             "picker" -> pickerScreen()
+            "plan" -> planScreen()
             else -> homeScreen()
         }
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -153,19 +154,11 @@ class MainActivity : Activity() {
         return c
     }
 
-    private fun askPin(onOk: () -> Unit) {
-        val e = u.input("Veli şifresi", numeric = true)
-        val box = u.col(20)
-        box.addView(e)
-        AlertDialog.Builder(this)
-            .setTitle("Veli şifresi")
-            .setView(box)
-            .setPositiveButton("Tamam") { _, _ ->
-                if (e.text.toString() == Store.pin && Store.pin.isNotEmpty()) onOk()
-                else toast("Şifre yanlış")
-            }
-            .setNegativeButton("Vazgeç", null)
-            .show()
+    private fun askPin(onOk: () -> Unit) = Auth.parent(this, u, onOk)
+
+    private fun focusMin(): Int {
+        if (Store.focusKind == "ilerlet") return 140
+        return Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)?.min ?: 25
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -236,6 +229,7 @@ class MainActivity : Activity() {
             c.put(u.button("ilerlet.com dersini başlat", C.BLUE, C.BG) { startIlerlet() }, 10, u)
         }
         c.put(u.link("Ödev ekle veya konuları düzenle", C.LIME) { show("entry") }, 6, u)
+        c.put(u.link("Programı düzenle (veli)") { askPin { parentOk = true; show("plan") } }, 0, u)
         return page(c, "home")
     }
 
@@ -480,7 +474,7 @@ class MainActivity : Activity() {
 
         val kind = if (Store.focusKind == "ilerlet") "ilerlet" else (Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)?.kind ?: "tekrar")
         val stats = u.row()
-        val a = u.card(); a.put(u.text("Bitirince", 12, C.MUTED), 0, u); a.put(u.text("+${Plan.rewardMin(kind)} dk telefon", 17, C.LIME, true), 4, u)
+        val a = u.card(); a.put(u.text("Bitirince", 12, C.MUTED), 0, u); a.put(u.text("+${Plan.rewardMin(kind, focusMin())} dk telefon", 17, C.LIME, true), 4, u)
         val b = u.card(); b.put(u.text("Puan", 12, C.MUTED), 0, u); b.put(u.text("+${Plan.rewardXp(kind)} XP", 17, C.TEXT, true), 4, u)
         stats.side(a); stats.side(b, 1f, 10, u)
         c.put(stats, 22, u)
@@ -504,6 +498,15 @@ class MainActivity : Activity() {
         }
         btnRow.side(pauseBtn)
         c.put(btnRow, 18, u)
+        if (Store.parentFree) {
+            val pf = u.card(C.LIME_DARK)
+            pf.put(u.text("Veli serbest modu açık. Ekran kapanınca kilit geri gelir, sayaç arkada sürüyor.", 13, C.LIME), 0, u)
+            c.put(pf, 12, u)
+        }
+        c.put(u.link("Veli: telefonu serbest bırak", C.LIME) { askPin { Auth.freePhone(this) } }, 6, u)
+        if (Store.focusKind == "blok") {
+            c.put(u.link("Veli: çalışılacak dersi değiştir", C.LIME) { askPin { changeBlock(Store.focusIdx, "focus") } }, 0, u)
+        }
         c.put(u.link("Erken çık (veli şifresi gerekir, 20 XP düşer)") {
             askPin {
                 Store.inFocus = false
@@ -547,7 +550,7 @@ class MainActivity : Activity() {
         c.put(u.space(60), 0, u)
         val t = u.title("Blok bitti", 32); t.gravity = Gravity.CENTER
         c.put(t, 0, u)
-        val s = u.text("+${Plan.rewardMin(kind)} dk telefon süresi ve +${Plan.rewardXp(kind)} XP kazandın.", 16, C.SOFT)
+        val s = u.text("+${Plan.rewardMin(kind, focusMin())} dk telefon süresi ve +${Plan.rewardXp(kind)} XP kazandın.", 16, C.SOFT)
         s.gravity = Gravity.CENTER
         c.put(s, 10, u)
         if (ilerlet || kind == "mini") {
@@ -599,7 +602,7 @@ class MainActivity : Activity() {
             }
         }
         if (reward) {
-            Store.balanceSec = Store.balanceSec + Plan.rewardMin(kind) * 60L
+            Store.balanceSec = Store.balanceSec + Plan.rewardMin(kind, focusMin()) * 60L
             Store.xp = Store.xp + Plan.rewardXp(kind)
         }
         Store.inFocus = false
@@ -620,6 +623,125 @@ class MainActivity : Activity() {
             Store.log("7 günlük seri bonusu: +60 dk")
         }
         toast("Günün tüm görevleri bitti: +20 dk bonus")
+    }
+
+    // ---------- Program düzenleme (veli) ----------
+
+    private fun planScreen(): View {
+        val c = u.col()
+        val dow = today.dayOfWeek.value
+        var day = Store.day(today)
+        if (!day.exists) {
+            if (Plan.needsEntry(dow)) Store.saveDay(today, day) else Plan.build(today)
+            day = Store.day(today)
+        }
+        c.put(u.title("Programı düzenle", 26), 0, u)
+        c.put(u.text("Veli modu. Bir dersi değiştirebilir, silebilir ya da yeni periyot ekleyebilirsin.", 13, C.MUTED), 6, u)
+        if (Plan.needsEntry(dow) && !day.entered) {
+            c.put(u.text("Bugünün konu girişi henüz yapılmadı. Eklediğin periyotlar giriş yapılınca programda kalır.", 13, C.ORANGE), 8, u)
+        }
+        day.blocks.forEachIndexed { i, b ->
+            val card = u.card()
+            card.put(u.text(Plan.title(b, day), 15, if (b.done) C.MUTED else C.TEXT, true), 0, u)
+            val active = Store.inFocus && Store.focusIdx == i && Store.focusDate == Store.key(today)
+            card.put(u.text("${b.min} dk" + (if (b.done) " · tamamlandı" else "") + (if (active) " · şu an çalışılıyor" else ""), 12, C.MUTED), 4, u)
+            if (!b.done) {
+                val r = u.row()
+                r.side(u.ghost("Dersi değiştir") { changeBlock(i, "plan") })
+                if (!active) r.side(u.ghost("Sil") { deleteBlock(i) }, 1f, 8, u)
+                card.put(r, 10, u)
+            }
+            c.put(card, 10, u)
+        }
+
+        val form = u.card(C.BG, C.LINE)
+        form.put(u.text("Periyot ekle", 15, C.TEXT, true), 0, u)
+        val subj = Spinner(this)
+        subj.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.DERSLER.map { Plan.short(it) })
+        subj.background = u.shape(C.CARD, 10, C.LINE, 1)
+        form.put(subj, 8, u)
+        val kind = Spinner(this)
+        kind.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.KINDS.map { it.second })
+        kind.background = u.shape(C.CARD, 10, C.LINE, 1)
+        form.put(kind, 8, u)
+        form.put(u.text("Süre", 12, C.MUTED), 10, u)
+        var minutes = 25
+        val opts = listOf(10, 25, 40, 50)
+        val row = u.row()
+        val btns = mutableListOf<TextView>()
+        fun paint() {
+            btns.forEachIndexed { i, t ->
+                val sel = opts[i] == minutes
+                t.background = if (sel) u.shape(C.LIME, 10) else u.shape(C.BG, 10, C.LINE, 1)
+                t.setTextColor(if (sel) C.BG else C.TEXT)
+            }
+        }
+        opts.forEachIndexed { i, m ->
+            val t = u.text("$m dk", 13, C.TEXT, true)
+            t.gravity = Gravity.CENTER
+            t.minHeight = u.dp(44)
+            t.setOnClickListener { minutes = m; paint() }
+            btns.add(t)
+            row.side(t, 1f, if (i == 0) 0 else 6, u)
+        }
+        paint()
+        form.put(row, 4, u)
+        form.put(u.button("Periyodu ekle", C.LIME, C.BG) {
+            val d = Store.day(today)
+            val s = Plan.DERSLER[subj.selectedItemPosition]
+            val k = Plan.KINDS[kind.selectedItemPosition].first
+            val nb = Block(s, k, minutes, hw = "veli", note = "Veli ekledi")
+            val firstMini = d.blocks.indexOfFirst { it.kind == "mini" && !it.done }
+            if (firstMini >= 0) d.blocks.add(firstMini, nb) else d.blocks.add(nb)
+            if (Store.inFocus && Store.focusDate == Store.key(today) && firstMini in 0..Store.focusIdx) Store.focusIdx = Store.focusIdx + 1
+            Store.saveDay(today, d)
+            Store.log("Veli periyot ekledi: ${Plan.short(s)}, $minutes dk")
+            Sync.now()
+            show("plan")
+        }, 12, u)
+        c.put(form, 16, u)
+        c.put(u.link("Bitti") { show("home") }, 8, u)
+        return page(c)
+    }
+
+    private fun changeBlock(i: Int, back: String) {
+        val names = Plan.DERSLER.map { Plan.short(it) }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Hangi ders çalışılsın?").setItems(names) { _, si ->
+            val kinds = Plan.KINDS.map { it.second }.toTypedArray()
+            AlertDialog.Builder(this).setTitle("Ne yapılsın?").setItems(kinds) { _, ki ->
+                val date = if (back == "focus") Store.parse(Store.focusDate) else today
+                val d = Store.day(date)
+                val b = d.blocks.getOrNull(i) ?: return@setItems
+                val old = Plan.short(b.subj)
+                if (!b.hw.startsWith("veli")) b.hw = "veli:" + b.subj + "|" + b.kind
+                b.subj = Plan.DERSLER[si]
+                b.kind = Plan.KINDS[ki].first
+                b.note = "Veli değiştirdi"
+                Store.saveDay(date, d)
+                Store.log("Veli dersi değiştirdi: $old yerine ${Plan.short(b.subj)}")
+                Sync.now()
+                show(back)
+            }.show()
+        }.show()
+    }
+
+    private fun deleteBlock(i: Int) {
+        AlertDialog.Builder(this).setTitle("Bu periyot silinsin mi?")
+            .setPositiveButton("Sil") { _, _ ->
+                val d = Store.day(today)
+                val b = d.blocks.getOrNull(i) ?: return@setPositiveButton
+                if (!b.hw.startsWith("veli")) {
+                    val skip = d.topics.optString("#skip", "")
+                    d.topics.put("#skip", skip + "," + b.subj + "|" + b.kind)
+                }
+                d.blocks.removeAt(i)
+                if (Store.inFocus && Store.focusDate == Store.key(today) && Store.focusIdx > i) Store.focusIdx = Store.focusIdx - 1
+                Store.saveDay(today, d)
+                Store.log("Veli periyodu sildi: ${Plan.short(b.subj)}")
+                Sync.now()
+                show("plan")
+            }
+            .setNegativeButton("Vazgeç", null).show()
     }
 
     // ---------- Program ----------
@@ -775,6 +897,21 @@ class MainActivity : Activity() {
         c.put(u.text("Ayarlar", 15, C.TEXT, true), 20, u)
         c.put(u.ghost("Bonus süre ver (+15 dk)") {
             Store.balanceSec = Store.balanceSec + 15 * 60L; Store.log("Veli 15 dk bonus verdi"); toast("+15 dk eklendi")
+        }, 8, u)
+        c.put(u.ghost("Telefonu ekran kapanana kadar serbest bırak") { Auth.freePhone(this) }, 8, u)
+        c.put(u.ghost("Bugünkü programı düzenle") { show("plan") }, 8, u)
+        c.put(u.ghost(if (Store.bioOn) "Parmak izi girişi: açık (kapat)" else "Parmak izi girişi: kapalı (aç)") {
+            if (Store.bioOn) {
+                Store.bioOn = false
+                show("parent")
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Parmak izi girişi")
+                    .setMessage("Android hangi parmağın okutulduğunu uygulamaya söylemez. Bu telefonda kayıtlı her parmak izi veli girişini açar.\n\nAbdullah'ın parmak izi bu telefonda kayıtlıysa onu Ayarlar > Güvenlik > Parmak izleri bölümünden silmeden bunu açma. Şifre her zaman çalışmaya devam eder.")
+                    .setPositiveButton("Anladım, aç") { _, _ -> Store.bioOn = true; Store.log("Parmak izi girişi açıldı"); show("parent") }
+                    .setNegativeButton("Vazgeç", null)
+                    .show()
+            }
         }, 8, u)
         c.put(u.ghost("Eğlence uygulamalarını seç (${Store.funApps.size})") { pickerMode = "fun"; show("picker") }, 8, u)
         c.put(u.ghost("Odakta izinli ek uygulamalar (${Store.extraAllowed.size})") { pickerMode = "allow"; show("picker") }, 8, u)

@@ -285,6 +285,7 @@ public static class Plan
             case "odev": return s + " · ödev";
             case "eksik": return s + " · eksik kapatma";
             case "zor": return s + " · zorlanılan konu";
+            case "serbest": return s + " · çalışma";
             default: return s;
         }
     }
@@ -302,11 +303,11 @@ public static class Plan
         return $"{(int?)b["m"] ?? 25} dk odak";
     }
 
-    public static int RewardMin(string kind)
+    public static int RewardMin(string kind, int min = 25)
     {
         var r = Store.Int("reward", 10);
         if (r <= 0) r = 10;
-        return kind switch { "mini" => Math.Max(1, r / 2), "ilerlet" => 20, _ => r };
+        return kind switch { "mini" => Math.Max(1, r / 2), "ilerlet" => 20, _ => Math.Max(1, r * min / 25) };
     }
 
     public static int RewardXp(string kind) => kind switch { "mini" => 20, "ilerlet" => 80, _ => 50 };
@@ -316,6 +317,7 @@ public static class Plan
     {
         var date = Store.Str("fDate", Today);
         string kind;
+        int min = 25;
         bool reward = true;
         if (Store.Str("fKind", "blok") == "ilerlet")
         {
@@ -331,6 +333,7 @@ public static class Plan
             var idx = Store.Int("fIdx", -1);
             var b = (blocks != null && idx >= 0 && idx < blocks.Count) ? blocks[idx]!.AsObject() : null;
             kind = (string)b?["k"] ?? "tekrar";
+            min = (int?)b?["m"] ?? 25;
             if (b == null || ((bool?)b["d"] ?? false)) reward = false;
             if (b != null && !((bool?)b["d"] ?? false))
             {
@@ -368,7 +371,7 @@ public static class Plan
         }
         if (reward)
         {
-            Store.Balance = Store.Balance + RewardMin(kind) * 60L;
+            Store.Balance = Store.Balance + RewardMin(kind, min) * 60L;
             Store.Add("xp", "i", RewardXp(kind));
         }
         Store.SetBool("inFocus", false);

@@ -103,10 +103,14 @@ object Plan {
         carryOld(date)
 
         val out = mutableListOf<Block>()
-        out.addAll(day.blocks.filter { it.done || it.kind == "eksik" || it.kind == "zor" })
-        val doneKeys = day.blocks.filter { it.done }.map { it.subj + "|" + it.kind }.toSet()
+        out.addAll(day.blocks.filter { it.done || it.kind == "eksik" || it.kind == "zor" || it.hw.startsWith("veli") })
+        val doneKeys = day.blocks.filter { it.done }.map { it.subj + "|" + it.kind }.toMutableSet()
+        // Velinin değiştirdiği blokların eski hali tekrar eklenmesin
+        day.blocks.filter { it.hw.startsWith("veli:") }.forEach { doneKeys.add(it.hw.removePrefix("veli:")) }
+        val skip: String = day.topics.optString("#skip", "") ?: ""
+        skip.split(",").filter { it.isNotBlank() }.forEach { doneKeys.add(it) }
 
-        var normalCount = out.count { it.kind != "mini" }
+        var normalCount = out.count { it.kind != "mini" && it.hw != "veli" }
         val hwBlocks = mutableListOf<Block>()
         val hws = Store.homeworks().filter { it.blocksLeft > 0 }.sortedBy { it.due }
         val alreadyHw = out.filter { it.kind == "odev" && !it.done }.groupingBy { it.hw }.eachCount()
@@ -174,6 +178,7 @@ object Plan {
             "odev" -> "$s · ödev"
             "eksik" -> "$s · eksik kapatma"
             "zor" -> "$s · zorlanılan konu"
+            "serbest" -> "$s · çalışma"
             else -> s
         }
     }
@@ -194,6 +199,7 @@ object Plan {
         }
         "eksik", "zor" -> if (b.note.isNotBlank()) b.note else "${b.min} dk odak"
         "mini" -> "Kelime ve kısa tekrar"
+        "serbest" -> "${b.min} dk odak"
         else -> "${b.min} dk odak"
     }
 
@@ -209,11 +215,14 @@ object Plan {
         }
     }
 
-    fun rewardMin(kind: String): Int = when (kind) {
+    /** Kazanılan telefon süresi: 25 dakikalık blok için ödül oranı, uzun periyotlarda orantılı. */
+    fun rewardMin(kind: String, min: Int = 25): Int = when (kind) {
         "mini" -> maxOf(1, Store.rewardPerBlock / 2)
         "ilerlet" -> 20
-        else -> Store.rewardPerBlock
+        else -> maxOf(1, Store.rewardPerBlock * min / 25)
     }
+
+    val KINDS = listOf("tekrar" to "Konu tekrarı", "soru" to "Soru çözümü", "hazirlik" to "Yarına hazırlık", "serbest" to "Serbest çalışma")
 
     fun rewardXp(kind: String): Int = when (kind) {
         "mini" -> 20

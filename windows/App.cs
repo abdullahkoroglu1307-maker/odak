@@ -518,7 +518,8 @@ public class FocusForm : Form
 
     void Tick()
     {
-        var (kind, title, subt, _) = Info();
+        var (kind, title, subt, total) = Info();
+        var mins = (int)(total / 60_000L);
         subject.Text = title;
         sub.Text = subt;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -529,13 +530,13 @@ public class FocusForm : Form
         {
             var s = Math.Max(0, left / 1000);
             time.Text = $"{s / 60:00}:{s % 60:00}";
-            info.Text = $"Bitirince +{Plan.RewardMin(kind)} dk süre ve +{Plan.RewardXp(kind)} XP. " + (paused > 0 ? "Yemek molasındasın." : "");
+            info.Text = $"Bitirince +{Plan.RewardMin(kind, mins)} dk süre ve +{Plan.RewardXp(kind)} XP. " + (paused > 0 ? "Yemek molasındasın." : "");
             m = paused > 0 ? "paused" : "run";
         }
         else
         {
             time.Text = "Bitti";
-            info.Text = $"+{Plan.RewardMin(kind)} dk süre ve +{Plan.RewardXp(kind)} XP kazandın. Bu konu nasıldı?";
+            info.Text = $"+{Plan.RewardMin(kind, mins)} dk süre ve +{Plan.RewardXp(kind)} XP kazandın. Bu konu nasıldı?";
             m = kind == "mini" || kind == "ilerlet" ? "done-simple" : "done";
         }
         if (m == mode) return;
