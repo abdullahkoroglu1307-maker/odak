@@ -73,7 +73,8 @@ class GuardService : AccessibilityService() {
         }
 
         if (pkg in Store.funApps) {
-            if (Store.balanceSec <= 0L) {
+            if (Store.balanceSec > 0L) Store.graceUsed = false
+            if (Store.balanceSec <= 0L && !graceOk(pkg, now)) {
                 block("bakiye")
                 return
             }
@@ -93,16 +94,44 @@ class GuardService : AccessibilityService() {
     }
 
     private fun charge() {
-        if (funPkg == null) return
+        val pkg = funPkg ?: return
         val now = System.currentTimeMillis()
         Store.balanceSec = Store.balanceSec - (now - funLast) / 1000L
         funLast = now
         if (Store.balanceSec <= 0L) {
+            if (graceOk(pkg, now)) {
+                val left = Store.graceUntil - now
+                if (left in 1L..120_000L && !warned) {
+                    warned = true
+                    ReminderReceiver.notify(this, 3, "Ek süren bitmek üzere", "2 dakika içinde maçı bitir, sonra eFootball kapanacak.")
+                }
+                return
+            }
             funPkg = null
             h.removeCallbacks(tick)
-            Store.log("Kazanılmış telefon süresi bitti")
+            Store.log(if (Store.balanceSec < 0L) "Ek süre bitti, eFootball kapatıldı (borç ${Store.balanceText()})" else "Kazanılmış telefon süresi bitti")
             block("bakiye")
         }
+    }
+
+    private var warned = false
+
+    /** Süre bitince sadece eFootball için 10 dakikalık ek süre. Oynanan dakikalar eksiye yazılır. */
+    private fun graceOk(pkg: String, now: Long): Boolean {
+        if (!isGraceApp(pkg)) return false
+        if (Store.graceUntil > now) return true
+        if (Store.graceUsed) return false
+        Store.graceUsed = true
+        Store.graceUntil = now + 10 * 60_000L
+        warned = false
+        Store.log("Süre bitti, eFootball için 10 dk ek süre başladı")
+        ReminderReceiver.notify(this, 3, "Telefon süren bitti", "eFootball için 10 dakika ek süren var. Bu süre eksiye yazılır, sonraki kazancından düşülür.")
+        return true
+    }
+
+    private fun isGraceApp(pkg: String): Boolean {
+        if (pkg in GRACE) return true
+        return appName(pkg).lowercase().replace(" ", "").contains("efootball")
     }
 
     private fun stopFun() {
@@ -147,6 +176,9 @@ class GuardService : AccessibilityService() {
 
     companion object {
         val IGNORE = setOf("com.android.systemui", "android")
+
+        /** eFootball paket adları. */
+        val GRACE = setOf("jp.konami.pesam", "jp.konami.pes2019", "jp.konami.efootball")
 
         val PHONE = setOf(
             "com.samsung.android.dialer", "com.samsung.android.incallui",

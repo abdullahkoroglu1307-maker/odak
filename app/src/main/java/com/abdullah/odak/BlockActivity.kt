@@ -56,7 +56,8 @@ class BlockActivity : Activity() {
                 root.put(u.link("Uygulamaya dön") { openMain() }, 8, u)
             }
             "bakiye" -> {
-                head(root, "Telefon süren bitti", "Çalışarak yeniden süre kazanabilirsin. Her odak bloğu ${Store.rewardPerBlock} dakika kazandırır.")
+                val debt = if (Store.balanceSec < 0L) " eFootball ek süresinden ${Store.balanceText()} borcun var, sonraki kazancından düşülecek." else ""
+                head(root, "Telefon süren bitti", "Çalışarak yeniden süre kazanabilirsin. Her odak bloğu ${Store.rewardPerBlock} dakika kazandırır.$debt")
                 root.put(u.space(1), 0, u)
                 val spacer = LinearLayout(this)
                 root.addView(spacer, LinearLayout.LayoutParams(1, 0, 1f))
@@ -67,7 +68,7 @@ class BlockActivity : Activity() {
                 head(root, "Odak süren devam ediyor", "Bu bloğun bitmesine $left kaldı. Bitirince telefon süresi kazanırsın.")
                 val bal = u.card()
                 bal.put(u.text("Kazanılmış süren", 12, C.MUTED), 0, u)
-                bal.put(u.text("${Store.balanceSec / 60} dk · odak bitince kullanabilirsin", 16, C.TEXT, true), 2, u)
+                bal.put(u.text(Store.balanceText() + " · odak bitince kullanabilirsin", 16, C.TEXT, true), 2, u)
                 root.put(bal, 28, u)
                 val spacer = LinearLayout(this)
                 root.addView(spacer, LinearLayout.LayoutParams(1, 0, 1f))

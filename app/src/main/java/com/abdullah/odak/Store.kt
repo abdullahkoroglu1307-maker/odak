@@ -86,10 +86,23 @@ object Store {
         get() = p.getBoolean("setup", false)
         set(v) = putB("setup", v)
 
-    /** Kazanılmış telefon süresi, saniye. */
+    /** Kazanılmış telefon süresi, saniye. eFootball ek süresinde eksiye düşebilir (borç). */
     var balanceSec: Long
         get() = p.getLong("bal", 0L)
-        set(v) = putL("bal", if (v < 0L) 0L else v)
+        set(v) = putL("bal", if (v < -3600L) -3600L else v)
+
+    /** Süre bitince tanınan ek süre: bitiş zamanı ve bu bitişte kullanıldı mı. */
+    var graceUntil: Long
+        get() = p.getLong("graceUntil", 0L)
+        set(v) = putL("graceUntil", v)
+    var graceUsed: Boolean
+        get() = p.getBoolean("graceUsed", false)
+        set(v) = putB("graceUsed", v)
+
+    fun balanceText(): String {
+        val m = balanceSec / 60L
+        return if (balanceSec < 0L) "−${-m} dk" else "$m dk"
+    }
     var xp: Int
         get() = p.getInt("xp", 0)
         set(v) = putI("xp", if (v < 0) 0 else v)

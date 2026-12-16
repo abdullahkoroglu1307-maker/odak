@@ -137,7 +137,13 @@ class MainActivity : Activity() {
     private fun balanceCard(): View {
         val c = u.card(C.LIME, pad = 18)
         c.put(u.text("Kazanılmış telefon süren", 13, C.BG, true), 0, u)
-        c.put(u.title("${Store.balanceSec / 60} dk", 38).also { it.setTextColor(C.BG) }, 2, u)
+        c.put(u.title(Store.balanceText(), 38).also { it.setTextColor(C.BG) }, 2, u)
+        if (Store.balanceSec < 0L) {
+            c.put(u.text("eFootball ek süresinden borç. Sonraki kazancından düşülür.", 12, C.BG), 4, u)
+        } else if (Store.graceUntil > System.currentTimeMillis()) {
+            val m = (Store.graceUntil - System.currentTimeMillis()) / 60_000L + 1
+            c.put(u.text("eFootball ek süresi: $m dk kaldı", 12, C.BG, true), 4, u)
+        }
         return c
     }
 
@@ -637,6 +643,7 @@ class MainActivity : Activity() {
             "Günün tüm blokları" to "+20 dk bonus",
             "ilerlet.com dersi" to "+20 dk",
             "7 günlük seri" to "+60 dk",
+            "Süre bitince eFootball ek süresi" to "10 dk, eksiye",
             "Odaktan kaçış denemesi" to "−5 dk"
         )
         for ((k, v) in rules) {
@@ -644,7 +651,7 @@ class MainActivity : Activity() {
             r.background = u.shape(C.CARD, 12)
             r.setPadding(u.dp(14), u.dp(12), u.dp(14), u.dp(12))
             r.side(u.text(k, 14))
-            r.addView(u.text(v, 14, if (v.startsWith("−")) C.ORANGE else C.LIME, true))
+            r.addView(u.text(v, 14, if (v.startsWith("−") || v.contains("eksi")) C.ORANGE else C.LIME, true))
             c.put(r, 8, u)
         }
 
