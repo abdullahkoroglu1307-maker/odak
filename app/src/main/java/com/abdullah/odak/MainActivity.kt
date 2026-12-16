@@ -206,7 +206,7 @@ class MainActivity : Activity() {
         val times = Plan.times(today, blocks)
         val nextIdx = blocks.indexOfFirst { !it.done }
         blocks.forEachIndexed { i, b ->
-            c.put(blockRow(times[i], Plan.title(b, day), Plan.subtitle(b), b.done, i == nextIdx), 8, u)
+            c.put(blockRow(times[i], Plan.title(b, day), Plan.subtitle(b, day), b.done, i == nextIdx), 8, u)
         }
         if (Plan.isIlerletDay(dow)) {
             val done = Store.ilerletDone(today)
@@ -268,16 +268,40 @@ class MainActivity : Activity() {
         c.put(u.title("Bugün okulda ne işlendi?"), 4, u)
 
         val inputs = mutableMapOf<String, EditText>()
+        val modes = mutableMapOf<String, String>()
         val lessons = Plan.school(dow)
         if (lessons.isNotEmpty()) {
             val card = u.card()
             for ((i, s) in lessons.withIndex()) {
-                card.put(u.text(s, 13, C.TEXT, true), if (i == 0) 0 else 12, u)
-                val e = u.input("İşlenen konuyu yaz", day.topic(s))
+                card.put(u.text(s, 13, C.TEXT, true), if (i == 0) 0 else 16, u)
+                val raw = day.topic(s)
+                modes[s] = when (raw) { Plan.BOS -> Plan.BOS; Plan.SORU -> Plan.SORU; else -> "konu" }
+                val e = u.input("İşlenen konuyu yaz", if (raw.startsWith("#")) "" else raw)
                 inputs[s] = e
+                val opts = listOf("konu" to "Konu işlendi", Plan.SORU to "Soru çözüldü", Plan.BOS to "Ders boş")
+                val chips = mutableListOf<Pair<String, TextView>>()
+                fun paint() {
+                    for ((k, t) in chips) {
+                        val sel = modes[s] == k
+                        t.background = if (sel) u.shape(C.LIME, 10) else u.shape(C.BG, 10, C.LINE, 1)
+                        t.setTextColor(if (sel) C.BG else C.TEXT)
+                    }
+                    e.visibility = if (modes[s] == "konu") View.VISIBLE else View.GONE
+                }
+                val r = u.row()
+                opts.forEachIndexed { j, (k, label) ->
+                    val t = u.text(label, 12, C.TEXT, true)
+                    t.gravity = Gravity.CENTER
+                    t.minHeight = u.dp(44)
+                    t.setOnClickListener { modes[s] = k; paint() }
+                    chips.add(Pair(k, t))
+                    r.side(t, 1f, if (j == 0) 0 else 6, u)
+                }
+                card.put(r, 6, u)
                 card.put(e, 6, u)
+                paint()
             }
-            card.put(u.text("Dersler okul programından geliyor. Ders işlenmediyse boş bırak.", 12, C.MUTED), 10, u)
+            card.put(u.text("Dersler okul programından geliyor. Ders boş geçtiyse son konudan soru çözümü gelir.", 12, C.MUTED), 10, u)
             c.put(card, 16, u)
         } else {
             c.put(u.text("Bugün okul yok. Sadece ödev ekleyebilirsin.", 14, C.SOFT), 12, u)
@@ -346,7 +370,7 @@ class MainActivity : Activity() {
             val blocks = (minutes + 24) / 25
             list.add(Homework(Store.newId(), Plan.DERSLER[subj.selectedItemPosition], desc.text.toString().trim(), Store.key(dueDays[due.selectedItemPosition]), blocks))
             Store.saveHomeworks(list)
-            saveTopics(inputs, false)
+            saveTopics(inputs, modes, false)
             Store.log("Ödev eklendi: ${Plan.short(Plan.DERSLER[subj.selectedItemPosition])}, $minutes dk")
             toast("$blocks ödev bloğu programa eklenecek")
             show("entry")
@@ -354,19 +378,24 @@ class MainActivity : Activity() {
         c.put(form, 12, u)
 
         c.put(u.button("Kaydet", C.LIME, C.BG) {
-            saveTopics(inputs, true)
+            saveTopics(inputs, modes, true)
             show("home")
         }, 20, u)
         c.put(u.link("Geri") { show("home") }, 4, u)
         return page(c)
     }
 
-    private fun saveTopics(inputs: Map<String, EditText>, finalize: Boolean) {
+    private fun saveTopics(inputs: Map<String, EditText>, modes: Map<String, String>, finalize: Boolean) {
         val day = Store.day(today)
         for ((s, e) in inputs) {
-            val t = e.text.toString().trim()
-            day.topics.put(s, t)
-            if (t.isNotBlank()) Store.setLastTopic(s, t)
+            val mode = modes[s] ?: "konu"
+            if (mode == "konu") {
+                val t = e.text.toString().trim()
+                day.topics.put(s, t)
+                if (t.isNotBlank()) Store.setLastTopic(s, t)
+            } else {
+                day.topics.put(s, mode)
+            }
         }
         val first = !day.entered
         if (finalize) day.entered = true
@@ -545,7 +574,7 @@ class MainActivity : Activity() {
                 }
                 if (hard) {
                     val hl = Store.hard()
-                    val topic = day.topic(b.subj).ifBlank { Store.lastTopic(b.subj) }
+                    val topic = Plan.topicText(day.topic(b.subj)).ifBlank { Store.lastTopic(b.subj) }
                     hl.add(Block(b.subj, "zor", 25, note = if (topic.isNotBlank()) topic else "Zorlandığın konu"))
                     Store.saveHard(hl)
                     Store.log("${Plan.short(b.subj)}: zorlandım işaretlendi")

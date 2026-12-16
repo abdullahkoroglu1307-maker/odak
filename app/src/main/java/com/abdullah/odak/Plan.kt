@@ -9,6 +9,11 @@ import java.util.Locale
 object Plan {
     val TR: Locale = Locale("tr", "TR")
     const val EDB = "Türk Dili ve Edebiyatı"
+    const val BOS = "#bos"
+    const val SORU = "#soru"
+
+    /** Konu kaydındaki özel işaretleri ayıklar. */
+    fun topicText(raw: String): String = if (raw.startsWith("#")) "" else raw
 
     /** Ödev eklerken seçilebilen dersler. */
     val DERSLER = listOf(
@@ -156,7 +161,12 @@ object Plan {
         return when (b.kind) {
             "tekrar" -> {
                 val t = day.topic(b.subj)
-                if (t.isNotBlank()) "$s · $t tekrarı" else "$s · bugünkü konunun tekrarı"
+                when {
+                    t == BOS -> "$s · son konudan soru çözümü"
+                    t == SORU -> "$s · derste çözülen soruların tekrarı"
+                    t.isNotBlank() -> "$s · $t tekrarı"
+                    else -> "$s · bugünkü konunun tekrarı"
+                }
             }
             "hazirlik" -> "$s · yarına hazırlık"
             "soru" -> "$s · soru çözümü"
@@ -168,7 +178,15 @@ object Plan {
         }
     }
 
-    fun subtitle(b: Block): String = when (b.kind) {
+    fun subtitle(b: Block, day: Day? = null): String = when (b.kind) {
+        "tekrar" -> when (day?.topic(b.subj)) {
+            BOS -> {
+                val t = Store.lastTopic(b.subj)
+                if (t.isNotBlank()) "Ders boş geçti · son konu: $t" else "Ders boş geçti · ${b.min} dk odak"
+            }
+            SORU -> "Benzer sorular çöz · ${b.min} dk odak"
+            else -> "${b.min} dk odak"
+        }
         "odev" -> if (b.note.isNotBlank()) b.note else "Ödev bloğu"
         "hazirlik" -> {
             val t = Store.lastTopic(b.subj)
