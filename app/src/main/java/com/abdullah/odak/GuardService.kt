@@ -31,9 +31,18 @@ class GuardService : AccessibilityService() {
         }
     }
 
+    private val syncTick = object : Runnable {
+        override fun run() {
+            Sync.now()
+            h.postDelayed(this, 60_000L)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         Store.init(this)
+        h.removeCallbacks(syncTick)
+        h.post(syncTick)
         homes = launchers()
         if (Store.guardOffAt > 0L) {
             Store.log("Koruma yeniden açıldı")

@@ -55,11 +55,17 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Sync.onUpdate = {
+            if (screen in setOf("home", "program", "rewards", "focus", "finished", "parent")) route()
+        }
         route()
+        Sync.now()
     }
 
     override fun onPause() {
         stopTicker()
+        Sync.onUpdate = null
+        Sync.now()
         super.onPause()
     }
 
@@ -420,6 +426,7 @@ class MainActivity : Activity() {
         Store.focusEnd = System.currentTimeMillis() + b.min * 60_000L
         Store.inFocus = true
         show("focus")
+        Sync.now()
     }
 
     private fun startIlerlet() {
@@ -433,6 +440,7 @@ class MainActivity : Activity() {
         Store.focusEnd = System.currentTimeMillis() + mins * 60_000L
         Store.inFocus = true
         show("focus")
+        Sync.now()
     }
 
     private fun focusInfo(): Pair<String, String> {
@@ -557,14 +565,17 @@ class MainActivity : Activity() {
     private fun complete(hard: Boolean) {
         val date = Store.parse(Store.focusDate)
         val kind: String
+        var reward = true
         if (Store.focusKind == "ilerlet") {
             kind = "ilerlet"
+            if (Store.ilerletDone(date)) reward = false
             Store.setIlerletDone(date)
-            Store.log("ilerlet.com dersine katıldı")
+            if (reward) Store.log("ilerlet.com dersine katıldı")
         } else {
             val day = Store.day(date)
             val b = day.blocks.getOrNull(Store.focusIdx)
             kind = b?.kind ?: "tekrar"
+            if (b == null || b.done) reward = false
             if (b != null && !b.done) {
                 b.done = true
                 if (b.kind == "odev") {
@@ -587,12 +598,15 @@ class MainActivity : Activity() {
                 }
             }
         }
-        Store.balanceSec = Store.balanceSec + Plan.rewardMin(kind) * 60L
-        Store.xp = Store.xp + Plan.rewardXp(kind)
+        if (reward) {
+            Store.balanceSec = Store.balanceSec + Plan.rewardMin(kind) * 60L
+            Store.xp = Store.xp + Plan.rewardXp(kind)
+        }
         Store.inFocus = false
         Store.focusEnd = 0L
         Store.pausedRemain = 0L
         show("home")
+        Sync.now()
     }
 
     private fun dayCompleted(date: LocalDate) {
@@ -773,6 +787,32 @@ class MainActivity : Activity() {
         }, 8, u)
         c.put(u.ghost("Ödevleri yönet (${Store.homeworks().size})") { manageHomework() }, 8, u)
         c.put(u.ghost("Veli şifresini değiştir") { changePin() }, 8, u)
+
+        c.put(u.text("Bilgisayar bağlantısı", 15, C.TEXT, true), 20, u)
+        val pc = u.card()
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm")
+        fun ts(ms: Long): String = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()).format(fmt)
+        if (Sync.paired()) {
+            pc.put(u.text(if (Store.syncLast > 0L) "Son eşitleme: " + ts(Store.syncLast) else "Henüz eşitlenmedi", 13, C.SOFT), 0, u)
+            if (Store.syncErr.isNotBlank()) pc.put(u.text("Hata: " + Store.syncErr, 13, C.ORANGE), 4, u)
+            pc.put(u.text(if (Store.pcSeen > 0L) "Bilgisayar son görülme: " + ts(Store.pcSeen) else "Bilgisayar henüz bağlanmadı", 13, C.SOFT), 4, u)
+        } else {
+            pc.put(u.text("Bilgisayar sürümüyle aynı bakiye ve programı kullanmak için sunucu adresini ve aile kodunu gir.", 13, C.SOFT), 0, u)
+        }
+        val url = u.input("Sunucu adresi (/exec ile biter)", Store.syncUrl)
+        val key = u.input("Aile kodu", Store.syncKey)
+        pc.put(url, 10, u)
+        pc.put(key, 8, u)
+        pc.put(u.ghost(if (Sync.paired()) "Bağlantıyı güncelle" else "Eşleştir") {
+            val first = !Sync.paired()
+            Store.syncUrl = url.text.toString().trim()
+            Store.syncKey = key.text.toString().trim()
+            if (first && Sync.paired()) Store.uploadAll()
+            Sync.now()
+            toast("Eşitleme başlatıldı")
+            h.postDelayed({ if (screen == "parent") show("parent") }, 4000)
+        }, 10, u)
+        c.put(pc, 8, u)
 
         c.put(u.text("Son olaylar", 15, C.TEXT, true), 20, u)
         val logs = Store.logs().take(25)

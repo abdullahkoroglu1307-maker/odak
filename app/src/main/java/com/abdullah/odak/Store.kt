@@ -71,10 +71,71 @@ object Store {
     fun key(d: LocalDate): String = d.format(dayFmt)
     fun parse(s: String): LocalDate = LocalDate.parse(s, dayFmt)
 
-    private fun putS(k: String, v: String) = p.edit().putString(k, v).apply()
-    private fun putI(k: String, v: Int) = p.edit().putInt(k, v).apply()
-    private fun putL(k: String, v: Long) = p.edit().putLong(k, v).apply()
-    private fun putB(k: String, v: Boolean) = p.edit().putBoolean(k, v).apply()
+    /** Sadece bu cihazda kalan ayarlar; geri kalan her şey bilgisayarla eşitlenir. */
+    private val LOCAL = setOf(
+        "setup", "fun", "allow", "setUntil", "guardOff", "sync_url", "sync_key",
+        "sync_q", "sync_last", "sync_err", "pc_seen_local"
+    )
+
+    fun isShared(k: String): Boolean = k !in LOCAL
+
+    private fun putS(k: String, v: String) { p.edit().putString(k, v).apply(); share(k, "s", v) }
+    private fun putI(k: String, v: Int) { p.edit().putInt(k, v).apply(); share(k, "i", v.toString()) }
+    private fun putL(k: String, v: Long) { p.edit().putLong(k, v).apply(); share(k, "l", v.toString()) }
+    private fun putB(k: String, v: Boolean) { p.edit().putBoolean(k, v).apply(); share(k, "b", v.toString()) }
+
+    private fun share(k: String, y: String, v: String) {
+        if (isShared(k)) Sync.enqueue(JSONObject().put("t", "set").put("k", k).put("y", y).put("v", v))
+    }
+
+    /** Eşitlemeden gelen değeri kuyruğa eklemeden yazar. */
+    fun rawPut(k: String, y: String, v: String) {
+        if (!isShared(k)) return
+        val e = p.edit()
+        try {
+            when (y) {
+                "i" -> e.putInt(k, v.toDouble().toInt())
+                "l" -> e.putLong(k, v.toDouble().toLong())
+                "b" -> e.putBoolean(k, v == "true")
+                else -> e.putString(k, v)
+            }
+            e.apply()
+        } catch (ex: Exception) {
+        }
+    }
+
+    /** Eşleme sırasında tüm ortak verileri sunucuya gönderir. */
+    fun uploadAll() {
+        for ((k, v) in p.all) {
+            if (!isShared(k) || v == null) continue
+            val y = when (v) {
+                is Int -> "i"
+                is Long -> "l"
+                is Boolean -> "b"
+                is String -> "s"
+                else -> continue
+            }
+            Sync.enqueue(JSONObject().put("t", "set").put("k", k).put("y", y).put("v", v.toString()))
+        }
+    }
+
+    // Eşitleme ayarları (yerel)
+    var syncUrl: String
+        get() = p.getString("sync_url", "") ?: ""
+        set(v) = p.edit().putString("sync_url", v).apply()
+    var syncKey: String
+        get() = p.getString("sync_key", "") ?: ""
+        set(v) = p.edit().putString("sync_key", v).apply()
+    var syncLast: Long
+        get() = p.getLong("sync_last", 0L)
+        set(v) = p.edit().putLong("sync_last", v).apply()
+    var syncErr: String
+        get() = p.getString("sync_err", "") ?: ""
+        set(v) = p.edit().putString("sync_err", v).apply()
+    val pcSeen: Long get() = p.getLong("pc_seen", 0L)
+
+    fun queue(): JSONArray = try { JSONArray(p.getString("sync_q", "[]")) } catch (e: Exception) { JSONArray() }
+    fun saveQueue(q: JSONArray) = p.edit().putString("sync_q", q.toString()).apply()
 
     var name: String
         get() = p.getString("name", "Abdullah") ?: "Abdullah"
@@ -89,7 +150,12 @@ object Store {
     /** Kazanılmış telefon süresi, saniye. eFootball ek süresinde eksiye düşebilir (borç). */
     var balanceSec: Long
         get() = p.getLong("bal", 0L)
-        set(v) = putL("bal", if (v < -3600L) -3600L else v)
+        set(v) {
+            val nv = if (v < -3600L) -3600L else v
+            val d = nv - p.getLong("bal", 0L)
+            p.edit().putLong("bal", nv).apply()
+            if (d != 0L) Sync.enqueue(JSONObject().put("t", "add").put("k", "bal").put("y", "l").put("v", d))
+        }
 
     /** Süre bitince tanınan ek süre: bitiş zamanı ve bu bitişte kullanıldı mı. */
     var graceUntil: Long
@@ -105,7 +171,12 @@ object Store {
     }
     var xp: Int
         get() = p.getInt("xp", 0)
-        set(v) = putI("xp", if (v < 0) 0 else v)
+        set(v) {
+            val nv = if (v < 0) 0 else v
+            val d = nv - p.getInt("xp", 0)
+            p.edit().putInt("xp", nv).apply()
+            if (d != 0) Sync.enqueue(JSONObject().put("t", "add").put("k", "xp").put("y", "i").put("v", d))
+        }
     var streak: Int
         get() = p.getInt("streak", 0)
         set(v) = putI("streak", v)
@@ -217,7 +288,11 @@ object Store {
 
     // Kaçış denemeleri
     fun escapes(d: LocalDate): Int = p.getInt("esc_" + key(d), 0)
-    fun addEscape(d: LocalDate) = putI("esc_" + key(d), escapes(d) + 1)
+    fun addEscape(d: LocalDate) {
+        val k = "esc_" + key(d)
+        p.edit().putInt(k, escapes(d) + 1).apply()
+        Sync.enqueue(JSONObject().put("t", "add").put("k", k).put("y", "i").put("v", 1))
+    }
 
     // ilerlet katılımı
     fun ilerletDone(d: LocalDate): Boolean = p.getBoolean("ilr_" + key(d), false)
@@ -227,9 +302,11 @@ object Store {
     fun log(text: String) {
         val arr = try { JSONArray(p.getString("log", "[]")) } catch (e: Exception) { JSONArray() }
         val out = JSONArray()
-        out.put(JSONObject().put("t", LocalDateTime.now().format(logFmt)).put("x", text))
+        val entry = JSONObject().put("t", LocalDateTime.now().format(logFmt)).put("x", "Telefon: $text")
+        out.put(entry)
         for (i in 0 until minOf(arr.length(), 79)) out.put(arr.get(i))
-        putS("log", out.toString())
+        p.edit().putString("log", out.toString()).apply()
+        Sync.enqueue(JSONObject().put("t", "log").put("v", entry))
     }
 
     fun logs(): List<Pair<String, String>> {
