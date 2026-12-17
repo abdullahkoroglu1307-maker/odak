@@ -1,5 +1,7 @@
-# Odak
+# Odak · Birlikte
 
-Abdullah için çalışma programı, odak modu ve kazanılmış telefon süresi uygulaması (Android).
+Abdullah ve Cemre için birlikte çalışma uygulaması (Android): ortak odak odası, sohbet, soru yarışması,
+ortak haftalık hedef ve seri, konu ve ödev paylaşımı, 10-B ders programına göre günlük plan.
 
-APK, her yüklemede GitHub Actions ile derlenir ve **Releases** bölümüne eklenir.
+- Sunucu: `sunucu/Code.gs` (Google Apps Script)
+- APK her yüklemede GitHub Actions ile derlenir ve Releases bölümüne eklenir.

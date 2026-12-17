@@ -3,17 +3,15 @@ package com.abdullah.odak
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.admin.DevicePolicyManager
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
-import android.provider.Settings
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -21,13 +19,20 @@ import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 class MainActivity : Activity() {
 
@@ -36,10 +41,21 @@ class MainActivity : Activity() {
     private var screen = "home"
     private val h = Handler(Looper.getMainLooper())
     private var ticker: Runnable? = null
-    private var pickerMode = "fun"
-    private var parentOk = false
+    private var chatList: LinearLayout? = null
+    private var chatScroll: ScrollView? = null
+    private var pickedImage: String = ""
+    private var askSubj = 0
+    private var askText = ""
+    private var askCorrect = "A"
 
     private val today: LocalDate get() = LocalDate.now()
+
+    private val poll = object : Runnable {
+        override fun run() {
+            Net.sync()
+            h.postDelayed(this, if (screen == "chat" || screen == "together") 4000L else 20000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,54 +67,67 @@ class MainActivity : Activity() {
         root.setBackgroundColor(C.BG)
         setContentView(root)
         ReminderReceiver.schedule(this)
+        openTab(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        openTab(intent)
+        route()
+    }
+
+    private fun openTab(i: Intent?) {
+        val t = i?.getStringExtra("tab") ?: ""
+        if (t.isNotBlank()) screen = t
     }
 
     override fun onResume() {
         super.onResume()
-        Sync.onUpdate = {
-            if (screen in setOf("home", "program", "rewards", "focus", "finished", "parent")) route()
-        }
+        Net.onUpdate = { onSynced() }
         route()
-        Sync.now()
+        h.removeCallbacks(poll)
+        h.post(poll)
     }
 
     override fun onPause() {
         stopTicker()
-        Sync.onUpdate = null
-        Sync.now()
+        h.removeCallbacks(poll)
+        Net.onUpdate = null
         super.onPause()
     }
 
+    private fun onSynced() {
+        when (screen) {
+            "chat" -> fillChat()
+            "home", "together", "questions", "program" -> if (!Store.inFocus) show(screen)
+            "focus" -> if (Store.focusKind == "oda") show("focus")
+        }
+    }
+
     private fun route() {
-        if (!Store.setupDone) {
-            show("setup"); return
-        }
-        if (!GuardService.isOn(this)) {
-            show("guardoff"); return
-        }
-        if (Store.inFocus) {
-            show(if (Store.lockActive()) "focus" else "finished"); return
-        }
-        if (screen in setOf("setup", "guardoff", "focus", "finished")) screen = "home"
-        if ((screen == "parent" || screen == "plan") && !parentOk) screen = "home"
+        if (!Store.setupDone) { show("setup"); return }
+        if (Store.inFocus) { show(if (Store.focusRunning()) "focus" else "finished"); return }
+        if (screen in setOf("setup", "focus", "finished")) screen = "home"
         show(screen)
     }
 
     private fun show(name: String) {
         stopTicker()
         screen = name
+        chatList = null
+        chatScroll = null
         root.removeAllViews()
         val v: View = when (name) {
             "setup" -> setupScreen()
-            "guardoff" -> guardOffScreen()
             "entry" -> entryScreen()
+            "plan" -> planScreen()
             "focus" -> focusScreen()
             "finished" -> finishedScreen()
+            "together" -> togetherScreen()
+            "chat" -> chatScreen()
+            "questions" -> questionsScreen()
+            "askq" -> askScreen()
             "program" -> programScreen()
-            "rewards" -> rewardsScreen()
-            "parent" -> parentScreen()
-            "picker" -> pickerScreen()
-            "plan" -> planScreen()
             else -> homeScreen()
         }
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -106,7 +135,7 @@ class MainActivity : Activity() {
 
     // ---------- Ortak yerleşim ----------
 
-    private fun page(content: LinearLayout, nav: String? = null): View {
+    private fun page(content: LinearLayout, nav: String? = null, bottom: View? = null): View {
         val outer = LinearLayout(this)
         outer.orientation = LinearLayout.VERTICAL
         val sv = ScrollView(this)
@@ -114,22 +143,50 @@ class MainActivity : Activity() {
         content.setPadding(u.dp(20), u.dp(24), u.dp(20), u.dp(28))
         sv.addView(content)
         outer.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (bottom != null) outer.addView(bottom)
         if (nav != null) outer.addView(navBar(nav))
+        if (content.tag == "chat") chatScroll = sv
         return outer
+    }
+
+    private fun unread(): Int {
+        val m = Store.msgs
+        var n = 0
+        for (i in 0 until m.length()) {
+            val o = m.getJSONObject(i)
+            if (o.optLong("id") > Store.readMsgId && o.optString("from") != Store.me && o.optString("kind") == "text") n++
+        }
+        return n
+    }
+
+    private fun pendingQuestions(): Int {
+        val q = Store.qs
+        var n = 0
+        for (i in 0 until q.length()) {
+            val o = q.getJSONObject(i)
+            if (o.optString("from") == Store.partner && o.optString("answer").isBlank()) n++
+        }
+        return n
     }
 
     private fun navBar(active: String): View {
         val bar = u.row()
         bar.setBackgroundColor(C.BG)
-        bar.setPadding(u.dp(8), u.dp(6), u.dp(8), u.dp(10))
-        val items = listOf("home" to "Bugün", "program" to "Program", "rewards" to "Ödüller", "parent" to "Veli")
+        bar.setPadding(u.dp(4), u.dp(4), u.dp(4), u.dp(8))
+        val un = unread()
+        val pq = pendingQuestions()
+        val items = listOf(
+            "home" to "Bugün",
+            "together" to "Birlikte",
+            "chat" to (if (un > 0) "Sohbet ($un)" else "Sohbet"),
+            "questions" to (if (pq > 0) "Sorular ($pq)" else "Sorular"),
+            "program" to "Program"
+        )
         for ((key, label) in items) {
-            val t = u.text(label, 13, if (key == active) C.LIME else C.MUTED, key == active)
+            val t = u.text(label, 12, if (key == active) C.LIME else C.MUTED, key == active)
             t.gravity = Gravity.CENTER
             t.minHeight = u.dp(48)
-            t.setOnClickListener {
-                if (key == "parent") askPin { parentOk = true; show("parent") } else show(key)
-            }
+            t.setOnClickListener { show(key) }
             bar.side(t)
         }
         val wrap = LinearLayout(this)
@@ -141,27 +198,58 @@ class MainActivity : Activity() {
         return wrap
     }
 
-    private fun balanceCard(): View {
-        val c = u.card(C.LIME, pad = 18)
-        c.put(u.text("Kazanılmış telefon süren", 13, C.BG, true), 0, u)
-        c.put(u.title(Store.balanceText(), 38).also { it.setTextColor(C.BG) }, 2, u)
-        if (Store.balanceSec < 0L) {
-            c.put(u.text("eFootball ek süresinden borç. Sonraki kazancından düşülür.", 12, C.BG), 4, u)
-        } else if (Store.graceUntil > System.currentTimeMillis()) {
-            val m = (Store.graceUntil - System.currentTimeMillis()) / 60_000L + 1
-            c.put(u.text("eFootball ek süresi: $m dk kaldı", 12, C.BG, true), 4, u)
-        }
-        return c
-    }
-
-    private fun askPin(onOk: () -> Unit) = Auth.parent(this, u, onOk)
-
-    private fun focusMin(): Int {
-        if (Store.focusKind == "ilerlet") return 140
-        return Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)?.min ?: 25
-    }
-
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    private fun mmss(ms: Long): String {
+        val s = (ms / 1000L).coerceAtLeast(0L)
+        return String.format(Plan.TR, "%02d:%02d", s / 60, s % 60)
+    }
+
+    private fun partnerToday(): JSONObject? {
+        val s = Store.srvStr("u_${Store.partner}_today")
+        if (s.isBlank()) return null
+        return try {
+            val o = JSONObject(s)
+            if (o.optString("date") == Store.key(today)) o else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun minutesOn(who: String, d: LocalDate): Long = Store.srvLong("u_${who}_min_" + Store.key(d))
+
+    private fun togetherStreak(): Int {
+        var d = today
+        if (minutesOn("abdullah", d) <= 0L || minutesOn("cemre", d) <= 0L) d = d.minusDays(1)
+        var n = 0
+        while (n < 30 && minutesOn("abdullah", d) > 0L && minutesOn("cemre", d) > 0L) {
+            n++
+            d = d.minusDays(1)
+        }
+        return n
+    }
+
+    private fun choiceRow(options: List<Pair<String, String>>, selected: () -> String, onPick: (String) -> Unit, accent: Int = C.LIME, size: Int = 13): LinearLayout {
+        val r = u.row()
+        val views = mutableListOf<Pair<String, TextView>>()
+        fun paint() {
+            for ((k, t) in views) {
+                val sel = k == selected()
+                t.background = if (sel) u.shape(accent, 10) else u.shape(C.BG, 10, C.LINE, 1)
+                t.setTextColor(if (sel) C.BG else C.TEXT)
+            }
+        }
+        options.forEachIndexed { i, (k, label) ->
+            val t = u.text(label, size, C.TEXT, true)
+            t.gravity = Gravity.CENTER
+            t.minHeight = u.dp(46)
+            t.setOnClickListener { onPick(k); paint() }
+            views.add(Pair(k, t))
+            r.side(t, 1f, if (i == 0) 0 else 6, u)
+        }
+        paint()
+        return r
+    }
 
     // ---------- Bugün ----------
 
@@ -177,21 +265,20 @@ class MainActivity : Activity() {
         val head = u.row()
         val left = u.col()
         left.put(u.text(Plan.dateTitle(today), 13, C.MUTED), 0, u)
-        left.put(u.title("Selam ${Store.name}", 28), 2, u)
+        left.put(u.title("Selam ${Store.myName}", 28), 2, u)
         head.side(left)
-        if (Store.streak > 0) {
-            head.addView(u.chip("${Store.streak} gün seri", C.LIME_DARK, C.LIME))
-        }
+        val st = togetherStreak()
+        if (st > 0) head.addView(u.chip("$st gün birlikte", C.LIME_DARK, C.LIME))
         c.put(head, 0, u)
-        c.put(balanceCard(), 18, u)
+
+        c.put(partnerStrip(), 16, u)
 
         if (Plan.needsEntry(dow) && !day.entered) {
             val card = u.card(C.CARD, C.LIME)
             card.put(u.title("Bugün okulda ne işlendi?", 20), 0, u)
-            card.put(u.text("Konuları ve varsa ödevleri gir, programın hazırlansın. 2 dakika sürer, 20 XP kazandırır.", 14, C.SOFT), 6, u)
+            card.put(u.text("Konuları ve ödevleri gir, programın hazırlansın. ${Store.partnerName} de ne çalıştığını görecek.", 14, C.SOFT), 6, u)
             card.put(u.button("Konuları ve ödevleri gir", C.LIME, C.BG) { show("entry") }, 14, u)
-            c.put(card, 18, u)
-            c.put(templatePreview(dow), 14, u)
+            c.put(card, 16, u)
             return page(c, "home")
         }
 
@@ -201,7 +288,9 @@ class MainActivity : Activity() {
         hr.side(u.title("Bugünkü program", 18))
         hr.addView(u.text("$doneCount / ${blocks.size} tamam", 13, C.MUTED))
         c.put(hr, 22, u)
-
+        if (blocks.isEmpty()) {
+            c.put(u.text("Bugün için blok yok. Programına periyot ya da ödev ekleyebilirsin.", 14, C.SOFT), 8, u)
+        }
         val times = Plan.times(today, blocks)
         val nextIdx = blocks.indexOfFirst { !it.done }
         blocks.forEachIndexed { i, b ->
@@ -209,19 +298,16 @@ class MainActivity : Activity() {
         }
         if (Plan.isIlerletDay(dow)) {
             val done = Store.ilerletDone(today)
-            val r = blockRow("19:00", "ilerlet.com dersi", if (done) "Katıldın · +20 dk kazandın" else "19:00–21:20 · telefon odakta, tarayıcı açık", done, false, C.BLUE_DARK, C.BLUE)
-            c.put(r, 8, u)
-        }
-        if (Plan.needsEntry(dow)) {
-            c.put(blockRow("esnek", "Akşam yemeği", "Çağrılınca odak ekranında Yemek molası'na bas", false, false, C.BG, C.MUTED), 8, u)
+            c.put(blockRow("19:00", "ilerlet.com dersi", if (done) "Katıldın" else "19:00–21:20", done, false, C.BLUE_DARK, C.BLUE), 8, u)
         }
 
         if (nextIdx >= 0) {
             val b = blocks[nextIdx]
-            c.put(u.button("${Plan.short(b.subj)} odağını başlat", C.TEXT, C.BG) { startFocus(nextIdx) }, 18, u)
+            c.put(u.button("${Plan.short(b.subj)} odağını başlat", C.TEXT, C.BG) { startSolo(nextIdx) }, 18, u)
+            c.put(u.button("${Store.partnerName} ile birlikte başlat", C.LIME, C.BG) { show("together") }, 10, u)
         } else if (blocks.isNotEmpty()) {
             val done = u.card(C.LIME_DARK)
-            done.put(u.text("Bugünün tüm blokları bitti. Harika iş.", 15, C.LIME, true), 0, u)
+            done.put(u.text("Bugünün tüm blokları bitti.", 15, C.LIME, true), 0, u)
             c.put(done, 18, u)
         }
         val now = LocalTime.now()
@@ -229,15 +315,30 @@ class MainActivity : Activity() {
             c.put(u.button("ilerlet.com dersini başlat", C.BLUE, C.BG) { startIlerlet() }, 10, u)
         }
         c.put(u.link("Ödev ekle veya konuları düzenle", C.LIME) { show("entry") }, 6, u)
-        c.put(u.link("Programı düzenle (veli)") { askPin { parentOk = true; show("plan") } }, 0, u)
+        c.put(u.link("Programımı düzenle") { show("plan") }, 0, u)
+        c.put(u.link("Ayarlar") { show("setup") }, 0, u)
         return page(c, "home")
     }
 
-    private fun templatePreview(dow: Int): View {
-        val card = u.card(C.BG, C.TRACK)
-        card.put(u.text("Bugünün planı", 13, C.MUTED), 0, u)
-        val t = Plan.template(dow)
-        for (b in t) card.put(u.text("· " + Plan.short(b.subj) + " " + Plan.kindName(b.kind).replace("mini", "${b.min} dk"), 14, C.SOFT), 4, u)
+    private fun partnerStrip(): View {
+        val card = u.card()
+        val p = partnerToday()
+        val seen = Store.srvLong("u_${Store.partner}_seen")
+        val online = seen > 0L && System.currentTimeMillis() - seen < 3 * 60_000L
+        val name = Store.partnerName
+        val f = p?.optJSONObject("focus")
+        val line1 = if (f != null && f.optBoolean("on") && f.optLong("end") > Store.now()) {
+            "$name şu an odakta: ${f.optString("subj")} · ${mmss(f.optLong("end") - Store.now())} kaldı"
+        } else if (online) "$name çevrimiçi" else "$name şu an çevrimdışı"
+        card.put(u.text(line1, 14, if (online) C.LIME else C.SOFT, true), 0, u)
+        if (p != null) {
+            val bl = p.optJSONArray("blocks")
+            val total = bl?.length() ?: 0
+            var done = 0
+            if (bl != null) for (i in 0 until total) if (bl.getJSONObject(i).optBoolean("d")) done++
+            card.put(u.text("Bugün $done / $total blok", 13, C.MUTED), 4, u)
+        }
+        card.setOnClickListener { show("together") }
         return card
     }
 
@@ -245,17 +346,478 @@ class MainActivity : Activity() {
         val r = u.row()
         r.background = if (next) u.shape(bg, 14, C.LIME, 2) else u.shape(bg, 14)
         r.setPadding(u.dp(14), u.dp(12), u.dp(14), u.dp(12))
-        val tt = u.text(time, 13, if (next) C.LIME else timeColor, next)
-        r.addView(tt, LinearLayout.LayoutParams(u.dp(52), ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (time.isNotBlank()) {
+            val tt = u.text(time, 13, if (next) C.LIME else timeColor, next)
+            r.addView(tt, LinearLayout.LayoutParams(u.dp(52), ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
         val mid = u.col()
         val t1 = u.text(title, 15, C.TEXT, true)
         if (done) t1.paintFlags = t1.paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
         mid.addView(t1)
         mid.put(u.text(sub, 12, C.MUTED), 2, u)
         r.side(mid)
-        if (done) r.addView(u.text("Tamam", 12, C.LIME, true))
-        if (done) r.alpha = 0.7f
+        if (done) {
+            r.addView(u.text("Tamam", 12, C.LIME, true))
+            r.alpha = 0.7f
+        }
         return r
+    }
+
+    // ---------- Birlikte ----------
+
+    private fun togetherScreen(): View {
+        val c = u.col()
+        c.put(u.title("Birlikte", 28), 0, u)
+        if (Store.syncErr.isNotBlank()) c.put(u.text("Bağlantı sorunu: " + Store.syncErr, 13, C.ORANGE), 6, u)
+
+        // Odak odası
+        val room = CheckJob.roomInfo()
+        val now = Store.now()
+        val card = u.card(C.CARD, C.LIME)
+        card.put(u.text("Odak odası", 13, C.MUTED), 0, u)
+        if (room != null && room.end > now) {
+            card.put(u.title("Birlikte odaktasınız", 20), 4, u)
+            card.put(u.text("${mmss(room.end - now)} kaldı · ${Store.nameOf(room.by)} başlattı", 14, C.SOFT), 4, u)
+            if (!Store.focusRunning()) card.put(u.button("Odağa katıl", C.LIME, C.BG) { joinRoom(room.end) }, 12, u)
+            else card.put(u.button("Odak ekranına dön", C.TEXT, C.BG) { show("focus") }, 12, u)
+        } else if (room != null && room.end + 5 * 60_000L > now) {
+            card.put(u.title("Mola", 20), 4, u)
+            card.put(u.text("Molanın bitmesine ${mmss(room.end + 5 * 60_000L - now)} var. Sohbet açık.", 14, C.SOFT), 4, u)
+            card.put(u.button("Sohbete git", C.TEXT, C.BG) { show("chat") }, 12, u)
+            card.put(u.button("Yeni tur başlat (25 dk)", C.LIME, C.BG) { startRoom(25) }, 8, u)
+        } else {
+            card.put(u.title("İkiniz aynı anda başlayın", 20), 4, u)
+            card.put(u.text("Sayaç iki telefonda aynı çalışır. Odak boyunca sohbet kapalı, molada açılır. Herkes kendi programındaki sıradaki bloğu çalışır.", 14, C.SOFT), 4, u)
+            val r = u.row()
+            r.side(u.button("25 dk başlat", C.LIME, C.BG) { startRoom(25) })
+            r.side(u.button("50 dk başlat", C.TEXT, C.BG) { startRoom(50) }, 1f, 8, u)
+            card.put(r, 12, u)
+        }
+        c.put(card, 16, u)
+
+        // Ortak hedef
+        val goalRaw = Store.srvLong("goal_week")
+        val goal = if (goalRaw <= 0L) 600L else goalRaw
+        val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        var mineW = 0L
+        var partW = 0L
+        var d = monday
+        while (!d.isAfter(today)) {
+            mineW += minutesOn(Store.me, d)
+            partW += minutesOn(Store.partner, d)
+            d = d.plusDays(1)
+        }
+        val total = mineW + partW
+        val g = u.card()
+        val gr = u.row()
+        gr.side(u.text("Haftalık ortak hedef", 15, C.TEXT, true))
+        gr.addView(u.text("${total / 60} / ${goal / 60} saat", 13, C.MUTED))
+        g.addView(gr)
+        g.put(u.bar(total.toFloat() / goal.toFloat()), 10, u)
+        g.put(u.text("${Store.myName}: ${mineW / 60} sa ${mineW % 60} dk  ·  ${Store.partnerName}: ${partW / 60} sa ${partW % 60} dk", 13, C.SOFT), 8, u)
+        val goalOpts = listOf(5, 10, 15, 20).map { (it * 60).toString() to "$it saat" }
+        g.put(choiceRow(goalOpts, { goal.toString() }, { v ->
+            Net.set("goal_week", v)
+            Net.message("haftalık ortak hedefi ${v.toInt() / 60} saat yaptı", "system")
+            Net.sync()
+        }, size = 12), 10, u)
+        c.put(g, 12, u)
+
+        // Seri ve rozetler
+        val streak = togetherStreak()
+        val s = u.card()
+        s.put(u.text("Birlikte seri: $streak gün", 15, C.TEXT, true), 0, u)
+        s.put(u.text("İkiniz de aynı gün en az bir blok bitirince seri büyür.", 12, C.MUTED), 4, u)
+        val badges = u.row()
+        badges.side(badge("İlk ortak gün", streak >= 1))
+        badges.side(badge("3 gün", streak >= 3), 1f, 6, u)
+        badges.side(badge("7 gün", streak >= 7), 1f, 6, u)
+        badges.side(badge("Hedef tamam", total >= goal), 1f, 6, u)
+        s.put(badges, 10, u)
+        c.put(s, 12, u)
+
+        // Partnerin günü
+        val p = partnerToday()
+        val pc = u.card()
+        pc.put(u.text("${Store.partnerName} bugün", 15, C.TEXT, true), 0, u)
+        if (p == null) {
+            pc.put(u.text("Henüz bir şey paylaşılmadı.", 13, C.MUTED), 6, u)
+        } else {
+            val topics = p.optJSONObject("topics")
+            if (topics != null && topics.length() > 0) {
+                pc.put(u.text("İşlenen konular", 12, C.MUTED), 8, u)
+                val keys = topics.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    pc.put(u.text("· $k: ${topics.optString(k)}", 13, C.SOFT), 2, u)
+                }
+            }
+            val bl = p.optJSONArray("blocks")
+            if (bl != null && bl.length() > 0) {
+                pc.put(u.text("Program", 12, C.MUTED), 8, u)
+                for (i in 0 until bl.length()) {
+                    val o = bl.getJSONObject(i)
+                    val dn = o.optBoolean("d")
+                    pc.put(u.text((if (dn) "Tamam · " else "· ") + o.optString("t"), 13, if (dn) C.LIME else C.SOFT), 2, u)
+                }
+            }
+            val hw = p.optJSONArray("hw")
+            if (hw != null && hw.length() > 0) {
+                pc.put(u.text("Ödevleri", 12, C.MUTED), 8, u)
+                for (i in 0 until hw.length()) {
+                    val o = hw.getJSONObject(i)
+                    val r = u.row()
+                    val due = try { Plan.dayName(Store.parse(o.optString("due"))) } catch (e: Exception) { "" }
+                    r.side(u.text("${Plan.short(o.optString("s"))}: ${o.optString("d").ifBlank { "ödev" }} · $due", 13, C.SOFT))
+                    val add = u.text("Bana da ekle", 12, C.LIME, true)
+                    add.setPadding(u.dp(8), u.dp(10), 0, u.dp(10))
+                    add.setOnClickListener {
+                        val list = Store.homeworks()
+                        list.add(Homework(Store.newId(), o.optString("s"), o.optString("d"), o.optString("due"), maxOf(1, o.optInt("b", 2))))
+                        Store.saveHomeworks(list)
+                        if (Store.day(today).entered || !Plan.needsEntry(today.dayOfWeek.value)) Plan.build(today)
+                        toast("Ödev programına eklendi")
+                    }
+                    r.addView(add)
+                    pc.put(r, 2, u)
+                }
+            }
+        }
+        c.put(pc, 12, u)
+        return page(c, "together")
+    }
+
+    private fun badge(s: String, on: Boolean): View {
+        val t = u.text(s, 11, if (on) C.LIME else C.MUTED, on)
+        t.gravity = Gravity.CENTER
+        t.setPadding(u.dp(4), u.dp(10), u.dp(4), u.dp(10))
+        t.background = u.shape(C.BG, 12, if (on) C.LIME else C.LINE, 1)
+        return t
+    }
+
+    private fun startRoom(min: Int) {
+        val now = Store.now()
+        val end = now + min * 60_000L
+        Net.set("room", JSONObject().put("start", now).put("end", end).put("by", Store.me).put("min", min).toString())
+        Net.message("ortak odak başlattı ($min dk). Gel!", "system")
+        joinRoom(end)
+    }
+
+    private fun joinRoom(end: Long) {
+        val day = Store.day(today)
+        val idx = day.blocks.indexOfFirst { !it.done }
+        Store.focusIdx = idx
+        Store.focusDate = Store.key(today)
+        Store.focusKind = "oda"
+        Store.pausedRemain = 0L
+        Store.focusStart = Store.now()
+        Store.focusEnd = end
+        Store.inFocus = true
+        Net.sync()
+        show("focus")
+    }
+
+    // ---------- Sohbet ----------
+
+    private fun chatScreen(): View {
+        val c = u.col()
+        c.tag = "chat"
+        if (Store.focusRunning()) {
+            c.put(u.title("Sohbet", 28), 0, u)
+            val card = u.card(C.LIME_DARK)
+            card.put(u.text("Odaktasın. Sohbet, odak bitince ya da molada açılır.", 15, C.LIME, true), 0, u)
+            card.put(u.text("Kalan süre: ${mmss(Store.focusEnd - Store.now())}", 14, C.SOFT), 6, u)
+            card.put(u.button("Odak ekranına dön", C.TEXT, C.BG) { show("focus") }, 12, u)
+            c.put(card, 16, u)
+            return page(c, "chat")
+        }
+        c.put(u.title(Store.partnerName, 24), 0, u)
+        val list = u.col()
+        c.put(list, 10, u)
+
+        val bottom = u.col()
+        bottom.setPadding(u.dp(12), u.dp(8), u.dp(12), u.dp(8))
+        bottom.setBackgroundColor(C.BG)
+        val quick = u.row()
+        listOf("Odak odasına gel", "Mola bitti, devam", "Bu soruyu anlamadım").forEachIndexed { i, q ->
+            val t = u.chip(q, C.CARD, C.SOFT)
+            t.textSize = 12f
+            t.gravity = Gravity.CENTER
+            t.setOnClickListener { send(q) }
+            quick.side(t, 1f, if (i == 0) 0 else 6, u)
+        }
+        bottom.addView(quick)
+        val r = u.row()
+        val input = u.input("Mesaj yaz")
+        input.maxLines = 4
+        r.side(input)
+        val sendBtn = u.button("Gönder", C.LIME, C.BG, 46) {
+            val tx = input.text.toString().trim()
+            if (tx.isNotEmpty()) {
+                input.setText("")
+                send(tx)
+            }
+        }
+        val lp = LinearLayout.LayoutParams(u.dp(96), ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.leftMargin = u.dp(8)
+        r.addView(sendBtn, lp)
+        bottom.put(r, 8, u)
+
+        val v = page(c, "chat", bottom)
+        chatList = list
+        fillChat()
+        return v
+    }
+
+    private fun send(text: String) {
+        Net.message(text)
+        val m = Store.msgs
+        m.put(JSONObject().put("id", Long.MAX_VALUE).put("ts", System.currentTimeMillis()).put("from", Store.me).put("kind", "pending").put("text", text))
+        fillChat(m)
+        Net.sync()
+    }
+
+    private fun fillChat(arr: JSONArray = Store.msgs) {
+        val list = chatList ?: return
+        list.removeAllViews()
+        val fmt = DateTimeFormatter.ofPattern("HH:mm")
+        val start = maxOf(0, arr.length() - 120)
+        if (arr.length() == 0) list.put(u.text("Henüz mesaj yok. İlk mesajı sen yaz.", 14, C.MUTED), 8, u)
+        for (i in start until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val from = o.optString("from")
+            val kind = o.optString("kind")
+            val time = Instant.ofEpochMilli(o.optLong("ts")).atZone(ZoneId.systemDefault()).format(fmt)
+            if (kind == "system") {
+                val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, C.MUTED)
+                t.gravity = Gravity.CENTER
+                list.put(t, 8, u)
+                continue
+            }
+            val mine = from == Store.me
+            val bubble = u.col(0)
+            bubble.setPadding(u.dp(12), u.dp(8), u.dp(12), u.dp(8))
+            bubble.background = u.shape(if (mine) C.LIME_DARK else C.CARD, 14)
+            bubble.addView(u.text(o.optString("text"), 15, if (mine) C.LIME else C.TEXT))
+            bubble.put(u.text(if (kind == "pending") "gönderiliyor" else time, 11, C.MUTED), 2, u)
+            val row = LinearLayout(this)
+            row.gravity = if (mine) Gravity.END else Gravity.START
+            row.addView(bubble, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            list.put(row, 6, u)
+        }
+        Store.readMsgId = Store.lastMsgId
+        val sv = chatScroll
+        sv?.post { sv.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    // ---------- Sorular ----------
+
+    private fun questionsScreen(): View {
+        val c = u.col()
+        c.put(u.title("Sorular", 28), 0, u)
+        c.put(u.text("Birbirinize kitaptan, testten soru gönderin. Doğru cevap puan kazandırır.", 13, C.MUTED), 6, u)
+
+        val qs = Store.qs
+        var myOk = 0
+        var partOk = 0
+        for (i in 0 until qs.length()) {
+            val o = qs.getJSONObject(i)
+            val ans = o.optString("answer")
+            if (ans.isBlank()) continue
+            val ok = ans == o.optString("correct")
+            if (o.optString("from") == Store.partner && ok) myOk++
+            if (o.optString("from") == Store.me && ok) partOk++
+        }
+        val score = u.row()
+        score.side(statCard(Store.myName, "$myOk doğru"))
+        score.side(statCard(Store.partnerName, "$partOk doğru"), 1f, 10, u)
+        c.put(score, 14, u)
+        c.put(u.button("Soru gönder", C.LIME, C.BG) {
+            pickedImage = ""
+            askText = ""
+            askCorrect = "A"
+            show("askq")
+        }, 12, u)
+
+        val all = (0 until qs.length()).map { qs.getJSONObject(it) }
+        val incoming = all.filter { it.optString("from") == Store.partner && it.optString("answer").isBlank() }
+        if (incoming.isNotEmpty()) {
+            c.put(u.title("Cevap bekleyenler", 18), 20, u)
+            for (o in incoming) c.put(questionCard(o, true), 10, u)
+        }
+        val history = all.filter { it.optString("answer").isNotBlank() || it.optString("from") == Store.me }.reversed().take(20)
+        if (history.isNotEmpty()) {
+            c.put(u.title("Geçmiş", 18), 20, u)
+            for (o in history) c.put(questionCard(o, false), 8, u)
+        }
+        return page(c, "questions")
+    }
+
+    private fun statCard(label: String, value: String): View {
+        val c = u.card()
+        c.put(u.text(label, 12, C.MUTED), 0, u)
+        c.put(u.text(value, 20, C.TEXT, true), 4, u)
+        return c
+    }
+
+    private fun questionCard(o: JSONObject, answerable: Boolean): View {
+        val card = u.card(C.CARD, if (answerable) C.BLUE else 0)
+        val from = o.optString("from")
+        val top = u.row()
+        top.side(u.text(Plan.short(o.optString("subj")), 15, C.TEXT, true))
+        top.addView(u.text(if (from == Store.me) "Senin sorun" else Store.nameOf(from), 12, C.MUTED))
+        card.addView(top)
+        if (o.optString("text").isNotBlank()) card.put(u.text(o.optString("text"), 14, C.SOFT), 6, u)
+        if (o.optBoolean("img")) {
+            val holder = u.col()
+            val load = u.link("Soru resmini göster", C.LIME) {}
+            load.setOnClickListener {
+                load.text = "Yükleniyor..."
+                Net.image(o.optLong("id")) { b64 ->
+                    holder.removeAllViews()
+                    val bmp = try {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (bmp == null) {
+                        holder.addView(u.text("Resim yüklenemedi", 13, C.ORANGE))
+                    } else {
+                        val iv = ImageView(this)
+                        iv.setImageBitmap(bmp)
+                        iv.adjustViewBounds = true
+                        holder.addView(iv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    }
+                }
+            }
+            holder.addView(load)
+            card.put(holder, 6, u)
+        }
+        val ans = o.optString("answer")
+        val correct = o.optString("correct")
+        if (answerable) {
+            card.put(u.text("Cevabın:", 12, C.MUTED), 10, u)
+            val letters = listOf("A", "B", "C", "D", "E").map { it to it }
+            card.put(choiceRow(letters, { "" }, { l -> answer(o, l) }, size = 16), 4, u)
+        } else if (ans.isNotBlank()) {
+            val ok = ans == correct
+            card.put(u.text(if (ok) "Cevap $ans · doğru" else "Cevap $ans · yanlış, doğrusu $correct", 13, if (ok) C.LIME else C.ORANGE, true), 8, u)
+        } else {
+            card.put(u.text("Cevap bekleniyor · doğru şık $correct", 12, C.MUTED), 8, u)
+        }
+        return card
+    }
+
+    private fun answer(o: JSONObject, letter: String) {
+        Net.enqueue(JSONObject().put("t", "q_ans").put("id", o.optLong("id")).put("answer", letter))
+        val qs = Store.qs
+        for (i in 0 until qs.length()) {
+            val q = qs.getJSONObject(i)
+            if (q.optLong("id") == o.optLong("id")) q.put("answer", letter)
+        }
+        Store.qs = qs
+        val ok = letter == o.optString("correct")
+        AlertDialog.Builder(this)
+            .setTitle(if (ok) "Doğru" else "Yanlış")
+            .setMessage(if (ok) "Cevap $letter, tebrikler." else "Doğru cevap ${o.optString("correct")}. Anlamadıysan ${Store.partnerName}'e sohbetten sor.")
+            .setPositiveButton("Tamam", null)
+            .show()
+        Net.sync()
+        show("questions")
+    }
+
+    private fun askScreen(): View {
+        val c = u.col()
+        c.put(u.title("Soru gönder", 26), 0, u)
+        c.put(u.text("Kitaptaki ya da testteki sorunun fotoğrafını seç, doğru şıkkı işaretle. ${Store.partnerName} çözsün.", 13, C.MUTED), 6, u)
+        val subj = Spinner(this)
+        subj.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.DERSLER.map { Plan.short(it) })
+        subj.background = u.shape(C.CARD, 10, C.LINE, 1)
+        subj.setSelection(askSubj)
+        c.put(subj, 14, u)
+        val text = u.input("Soru metni (fotoğraf varsa isteğe bağlı)", askText)
+        text.minLines = 3
+        text.gravity = Gravity.TOP
+        c.put(text, 10, u)
+
+        if (pickedImage.isNotBlank()) {
+            val bytes = Base64.decode(pickedImage, Base64.DEFAULT)
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            if (bmp != null) {
+                val iv = ImageView(this)
+                iv.setImageBitmap(bmp)
+                iv.adjustViewBounds = true
+                c.put(iv, 10, u)
+            }
+        }
+        c.put(u.ghost(if (pickedImage.isBlank()) "Fotoğraf seç" else "Fotoğrafı değiştir") {
+            askSubj = subj.selectedItemPosition
+            askText = text.text.toString()
+            val i = Intent(Intent.ACTION_GET_CONTENT)
+            i.type = "image/*"
+            startActivityForResult(Intent.createChooser(i, "Soru fotoğrafı"), 42)
+        }, 10, u)
+
+        c.put(u.text("Doğru şık", 12, C.MUTED), 14, u)
+        val letters = listOf("A", "B", "C", "D", "E").map { it to it }
+        c.put(choiceRow(letters, { askCorrect }, { l -> askCorrect = l }, size = 16), 4, u)
+
+        c.put(u.button("Gönder", C.LIME, C.BG) {
+            val tx = text.text.toString().trim()
+            if (tx.isEmpty() && pickedImage.isBlank()) {
+                toast("Soru metni yaz ya da fotoğraf seç")
+            } else {
+                Net.enqueue(
+                    JSONObject().put("t", "q_add").put("subj", Plan.DERSLER[subj.selectedItemPosition])
+                        .put("text", tx).put("img", pickedImage).put("correct", askCorrect)
+                )
+                pickedImage = ""
+                askText = ""
+                toast("Soru gönderiliyor")
+                Net.sync()
+                show("questions")
+            }
+        }, 18, u)
+        c.put(u.link("Vazgeç") { show("questions") }, 4, u)
+        return page(c)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 42 || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            val opts = BitmapFactory.Options()
+            opts.inJustDecodeBounds = true
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            var sample = 1
+            while (opts.outWidth / sample > 1600 || opts.outHeight / sample > 1600) sample *= 2
+            val o2 = BitmapFactory.Options()
+            o2.inSampleSize = sample
+            val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) }
+            if (bmp == null) {
+                toast("Fotoğraf açılamadı")
+            } else {
+                var maxSide = 900
+                var quality = 70
+                var b64: String
+                while (true) {
+                    val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height).toFloat())
+                    val scaled = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                    b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    if (b64.length < 45000 || maxSide < 300) break
+                    if (quality > 45) quality -= 10 else maxSide = (maxSide * 0.8f).toInt()
+                }
+                if (b64.length >= 45000) toast("Fotoğraf çok büyük, başka bir fotoğraf dene") else pickedImage = b64
+            }
+        } catch (e: Exception) {
+            toast("Fotoğraf açılamadı")
+        }
+        show("askq")
     }
 
     // ---------- Konu ve ödev girişi ----------
@@ -264,53 +826,37 @@ class MainActivity : Activity() {
         val c = u.col()
         val dow = today.dayOfWeek.value
         val day = Store.day(today)
+        val lessons = Plan.school(dow)
         c.put(u.text(Plan.dateTitle(today), 13, C.MUTED), 0, u)
-        c.put(u.title("Bugün okulda ne işlendi?"), 4, u)
+        c.put(u.title(if (lessons.isNotEmpty()) "Bugün okulda ne işlendi?" else "Ödevler"), 4, u)
 
         val inputs = mutableMapOf<String, EditText>()
         val modes = mutableMapOf<String, String>()
-        val lessons = Plan.school(dow)
         if (lessons.isNotEmpty()) {
             val card = u.card()
             for ((i, s) in lessons.withIndex()) {
                 card.put(u.text(s, 13, C.TEXT, true), if (i == 0) 0 else 16, u)
                 val raw = day.topic(s)
-                modes[s] = when (raw) { Plan.BOS -> Plan.BOS; Plan.SORU -> Plan.SORU; else -> "konu" }
+                modes[s] = when (raw) {
+                    Plan.BOS -> Plan.BOS
+                    Plan.SORU -> Plan.SORU
+                    else -> "konu"
+                }
                 val e = u.input("İşlenen konuyu yaz", if (raw.startsWith("#")) "" else raw)
                 inputs[s] = e
+                e.visibility = if (modes[s] == "konu") View.VISIBLE else View.GONE
                 val opts = listOf("konu" to "Konu işlendi", Plan.SORU to "Soru çözüldü", Plan.BOS to "Ders boş")
-                val chips = mutableListOf<Pair<String, TextView>>()
-                fun paint() {
-                    for ((k, t) in chips) {
-                        val sel = modes[s] == k
-                        t.background = if (sel) u.shape(C.LIME, 10) else u.shape(C.BG, 10, C.LINE, 1)
-                        t.setTextColor(if (sel) C.BG else C.TEXT)
-                    }
-                    e.visibility = if (modes[s] == "konu") View.VISIBLE else View.GONE
-                }
-                val r = u.row()
-                opts.forEachIndexed { j, (k, label) ->
-                    val t = u.text(label, 12, C.TEXT, true)
-                    t.gravity = Gravity.CENTER
-                    t.minHeight = u.dp(44)
-                    t.setOnClickListener { modes[s] = k; paint() }
-                    chips.add(Pair(k, t))
-                    r.side(t, 1f, if (j == 0) 0 else 6, u)
-                }
-                card.put(r, 6, u)
+                card.put(choiceRow(opts, { modes[s] ?: "konu" }, { k ->
+                    modes[s] = k
+                    e.visibility = if (k == "konu") View.VISIBLE else View.GONE
+                }, size = 12), 6, u)
                 card.put(e, 6, u)
-                paint()
             }
-            card.put(u.text("Dersler okul programından geliyor. Ders boş geçtiyse son konudan soru çözümü gelir.", 12, C.MUTED), 10, u)
+            card.put(u.text("Ders boş geçtiyse son konudan soru çözümü gelir.", 12, C.MUTED), 10, u)
             c.put(card, 16, u)
-        } else {
-            c.put(u.text("Bugün okul yok. Sadece ödev ekleyebilirsin.", 14, C.SOFT), 12, u)
         }
 
-        // Ödevler
-        val hr = u.row()
-        hr.side(u.title("Ödevler", 18))
-        c.put(hr, 22, u)
+        if (lessons.isNotEmpty()) c.put(u.title("Ödevler", 18), 22, u)
         val hws = Store.homeworks()
         if (hws.isEmpty()) c.put(u.text("Kayıtlı ödev yok.", 14, C.MUTED), 8, u)
         for (hw in hws) {
@@ -321,20 +867,28 @@ class MainActivity : Activity() {
             top.addView(u.text("Teslim: " + Plan.dayName(due), 12, C.BLUE, true))
             card.addView(top)
             if (hw.desc.isNotBlank()) card.put(u.text(hw.desc, 14, C.SOFT), 6, u)
-            card.put(u.text("${hw.blocksLeft} ödev bloğu kaldı", 12, C.MUTED), 6, u)
+            val bottom = u.row()
+            bottom.side(u.text("${hw.blocksLeft} ödev bloğu kaldı", 12, C.MUTED))
+            val del = u.text("Sil", 12, C.ORANGE, true)
+            del.setPadding(u.dp(12), u.dp(8), 0, u.dp(8))
+            del.setOnClickListener {
+                Store.saveHomeworks(Store.homeworks().filter { it.id != hw.id })
+                saveTopics(inputs, modes, false)
+                show("entry")
+            }
+            bottom.addView(del)
+            card.put(bottom, 6, u)
             c.put(card, 8, u)
         }
 
-        // Yeni ödev formu
         val form = u.card(C.BG, C.LINE)
         form.put(u.text("Yeni ödev", 14, C.TEXT, true), 0, u)
         val subj = Spinner(this)
-        subj.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.DERSLER)
+        subj.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.DERSLER.map { Plan.short(it) })
         subj.background = u.shape(C.CARD, 10, C.LINE, 1)
         form.put(subj, 8, u)
         val desc = u.input("Ödev ne? (ör. kitap s. 48–50)")
         form.put(desc, 8, u)
-
         val dueDays = (1..7).map { today.plusDays(it.toLong()) }
         val dueLabels = dueDays.mapIndexed { i, d -> if (i == 0) "Yarın (" + Plan.dayName(d) + ")" else Plan.dayName(d) }
         val due = Spinner(this)
@@ -342,36 +896,16 @@ class MainActivity : Activity() {
         due.background = u.shape(C.CARD, 10, C.LINE, 1)
         form.put(u.text("Teslim günü", 12, C.MUTED), 10, u)
         form.put(due, 4, u)
-
         form.put(u.text("Sence ne kadar sürer?", 12, C.MUTED), 10, u)
-        var minutes = 50
-        val opts = listOf(25, 50, 75, 100)
-        val row = u.row()
-        val btns = mutableListOf<TextView>()
-        fun paint() {
-            btns.forEachIndexed { i, t ->
-                val sel = opts[i] == minutes
-                t.background = if (sel) u.shape(C.BLUE, 10) else u.shape(C.BG, 10, C.LINE, 1)
-                t.setTextColor(if (sel) C.BG else C.TEXT)
-            }
-        }
-        opts.forEachIndexed { i, m ->
-            val t = u.text("$m dk", 13, C.TEXT, true)
-            t.gravity = Gravity.CENTER
-            t.minHeight = u.dp(44)
-            t.setOnClickListener { minutes = m; paint() }
-            btns.add(t)
-            row.side(t, 1f, if (i == 0) 0 else 6, u)
-        }
-        paint()
-        form.put(row, 4, u)
+        var minutes = "50"
+        form.put(choiceRow(listOf("25", "50", "75", "100").map { it to "$it dk" }, { minutes }, { minutes = it }, C.BLUE), 4, u)
         form.put(u.ghost("Ödevi ekle") {
             val list = Store.homeworks()
-            val blocks = (minutes + 24) / 25
+            val m = minutes.toInt()
+            val blocks = (m + 24) / 25
             list.add(Homework(Store.newId(), Plan.DERSLER[subj.selectedItemPosition], desc.text.toString().trim(), Store.key(dueDays[due.selectedItemPosition]), blocks))
             Store.saveHomeworks(list)
             saveTopics(inputs, modes, false)
-            Store.log("Ödev eklendi: ${Plan.short(Plan.DERSLER[subj.selectedItemPosition])}, $minutes dk")
             toast("$blocks ödev bloğu programa eklenecek")
             show("entry")
         }, 12, u)
@@ -379,6 +913,7 @@ class MainActivity : Activity() {
 
         c.put(u.button("Kaydet", C.LIME, C.BG) {
             saveTopics(inputs, modes, true)
+            Net.sync()
             show("home")
         }, 20, u)
         c.put(u.link("Geri") { show("home") }, 4, u)
@@ -397,235 +932,12 @@ class MainActivity : Activity() {
                 day.topics.put(s, mode)
             }
         }
-        val first = !day.entered
         if (finalize) day.entered = true
         Store.saveDay(today, day)
-        if (finalize || day.entered) Plan.build(today)
-        if (finalize && first) {
-            Store.xp = Store.xp + 20
-            Store.log("Günlük konu girişi yapıldı")
-        }
+        if (day.entered || !Plan.needsEntry(today.dayOfWeek.value)) Plan.build(today)
     }
 
-    // ---------- Odak ----------
-
-    private fun startFocus(idx: Int) {
-        val day = Store.day(today)
-        if (idx !in day.blocks.indices) return
-        val b = day.blocks[idx]
-        Store.focusIdx = idx
-        Store.focusDate = Store.key(today)
-        Store.focusKind = "blok"
-        Store.pausedRemain = 0L
-        Store.focusEnd = System.currentTimeMillis() + b.min * 60_000L
-        Store.inFocus = true
-        show("focus")
-        Sync.now()
-    }
-
-    private fun startIlerlet() {
-        val end = LocalTime.of(21, 20)
-        val now = LocalTime.now()
-        val mins = java.time.Duration.between(now, end).toMinutes().coerceIn(30L, 140L)
-        Store.focusIdx = -1
-        Store.focusDate = Store.key(today)
-        Store.focusKind = "ilerlet"
-        Store.pausedRemain = 0L
-        Store.focusEnd = System.currentTimeMillis() + mins * 60_000L
-        Store.inFocus = true
-        show("focus")
-        Sync.now()
-    }
-
-    private fun focusInfo(): Pair<String, String> {
-        if (Store.focusKind == "ilerlet") return Pair("ilerlet.com dersi", "Tarayıcı açık, diğer uygulamalar kapalı")
-        val day = Store.day(Store.parse(Store.focusDate))
-        val b = day.blocks.getOrNull(Store.focusIdx) ?: return Pair("Odak", "")
-        return Pair(Plan.short(b.subj), Plan.title(b, day).substringAfter(" · ", ""))
-    }
-
-    private fun focusScreen(): View {
-        val c = u.col()
-        c.gravity = Gravity.CENTER_HORIZONTAL
-        val (subject, sub) = focusInfo()
-        val total: Long = if (Store.focusKind == "ilerlet") 140 * 60_000L else {
-            val day = Store.day(Store.parse(Store.focusDate))
-            (day.blocks.getOrNull(Store.focusIdx)?.min ?: 25) * 60_000L
-        }
-
-        val pill = u.chip("Telefon odakta", C.CARD, C.LIME)
-        c.put(pill, 0, u, ViewGroup.LayoutParams.WRAP_CONTENT)
-        val st = u.text("Şu an", 13, C.MUTED); st.gravity = Gravity.CENTER
-        c.put(st, 18, u)
-        val t = u.title(subject, 26); t.gravity = Gravity.CENTER
-        c.put(t, 4, u)
-        val s2 = u.text(sub, 15, C.MUTED); s2.gravity = Gravity.CENTER
-        c.put(s2, 4, u)
-
-        val ringBox = FrameLayout(this)
-        val ring = RingView(this)
-        ringBox.addView(ring, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val time = u.title("00:00", 56)
-        time.gravity = Gravity.CENTER
-        ringBox.addView(time, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val rlp = LinearLayout.LayoutParams(u.dp(250), u.dp(250))
-        rlp.topMargin = u.dp(20)
-        c.addView(ringBox, rlp)
-
-        val kind = if (Store.focusKind == "ilerlet") "ilerlet" else (Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)?.kind ?: "tekrar")
-        val stats = u.row()
-        val a = u.card(); a.put(u.text("Bitirince", 12, C.MUTED), 0, u); a.put(u.text("+${Plan.rewardMin(kind, focusMin())} dk telefon", 17, C.LIME, true), 4, u)
-        val b = u.card(); b.put(u.text("Puan", 12, C.MUTED), 0, u); b.put(u.text("+${Plan.rewardXp(kind)} XP", 17, C.TEXT, true), 4, u)
-        stats.side(a); stats.side(b, 1f, 10, u)
-        c.put(stats, 22, u)
-
-        val allow = u.card(C.BG, C.TRACK)
-        allow.put(u.text("Odakta açık kalanlar: telefon araması, acil durum, hesap makinesi" + (if (Store.focusKind == "ilerlet") ", tarayıcı" else ""), 13, C.SOFT), 0, u)
-        c.put(allow, 12, u)
-
-        val paused = Store.pausedRemain > 0L
-        val btnRow = u.row()
-        val pauseBtn = u.ghost(if (paused) "Devam et" else "Yemek molası") {
-            if (Store.pausedRemain > 0L) {
-                Store.focusEnd = System.currentTimeMillis() + Store.pausedRemain
-                Store.pausedRemain = 0L
-            } else {
-                Store.pausedRemain = (Store.focusEnd - System.currentTimeMillis()).coerceAtLeast(1000L)
-                Store.focusEnd = 0L
-                Store.log("Yemek molası verildi")
-            }
-            show("focus")
-        }
-        btnRow.side(pauseBtn)
-        c.put(btnRow, 18, u)
-        if (Store.parentFree) {
-            val pf = u.card(C.LIME_DARK)
-            pf.put(u.text("Veli serbest modu açık. Ekran kapanınca kilit geri gelir, sayaç arkada sürüyor.", 13, C.LIME), 0, u)
-            c.put(pf, 12, u)
-        }
-        c.put(u.link("Veli: telefonu serbest bırak", C.LIME) { askPin { Auth.freePhone(this) } }, 6, u)
-        if (Store.focusKind == "blok") {
-            c.put(u.link("Veli: çalışılacak dersi değiştir", C.LIME) { askPin { changeBlock(Store.focusIdx, "focus") } }, 0, u)
-        }
-        c.put(u.link("Erken çık (veli şifresi gerekir, 20 XP düşer)") {
-            askPin {
-                Store.inFocus = false
-                Store.focusEnd = 0L
-                Store.pausedRemain = 0L
-                Store.xp = Store.xp - 20
-                Store.log("Odak veli şifresiyle erken bitirildi")
-                show("home")
-            }
-        }, 6, u)
-
-        val tick = object : Runnable {
-            override fun run() {
-                val left = if (Store.pausedRemain > 0L) Store.pausedRemain else Store.focusEnd - System.currentTimeMillis()
-                if (left <= 0L && Store.pausedRemain <= 0L) {
-                    show("finished"); return
-                }
-                val sec = left / 1000L
-                time.text = String.format(Plan.TR, "%02d:%02d", sec / 60, sec % 60)
-                ring.progress = 1f - left.toFloat() / total.toFloat()
-                h.postDelayed(this, 1000)
-            }
-        }
-        ticker = tick
-        tick.run()
-        return page(c)
-    }
-
-    private fun stopTicker() {
-        ticker?.let { h.removeCallbacks(it) }
-        ticker = null
-    }
-
-    private fun finishedScreen(): View {
-        val c = u.col()
-        c.gravity = Gravity.CENTER_HORIZONTAL
-        val ilerlet = Store.focusKind == "ilerlet"
-        val day = Store.day(Store.parse(Store.focusDate))
-        val b = day.blocks.getOrNull(Store.focusIdx)
-        val kind = if (ilerlet) "ilerlet" else (b?.kind ?: "tekrar")
-        c.put(u.space(60), 0, u)
-        val t = u.title("Blok bitti", 32); t.gravity = Gravity.CENTER
-        c.put(t, 0, u)
-        val s = u.text("+${Plan.rewardMin(kind, focusMin())} dk telefon süresi ve +${Plan.rewardXp(kind)} XP kazandın.", 16, C.SOFT)
-        s.gravity = Gravity.CENTER
-        c.put(s, 10, u)
-        if (ilerlet || kind == "mini") {
-            c.put(u.button("Tamam", C.LIME, C.BG) { complete(false) }, 40, u)
-        } else {
-            val q = u.text("Bu konu nasıldı?", 15, C.TEXT, true); q.gravity = Gravity.CENTER
-            c.put(q, 40, u)
-            c.put(u.button("Anladım", C.TEXT, C.BG) { complete(false) }, 12, u)
-            c.put(u.button("Zorlandım", C.ORANGE_DARK, C.ORANGE) { complete(true) }, 10, u)
-            c.put(u.text("Zorlandım dersen bu konu cumartesi tekrar gelir.", 12, C.MUTED).also { it.gravity = Gravity.CENTER }, 10, u)
-        }
-        return page(c)
-    }
-
-    private fun complete(hard: Boolean) {
-        val date = Store.parse(Store.focusDate)
-        val kind: String
-        var reward = true
-        if (Store.focusKind == "ilerlet") {
-            kind = "ilerlet"
-            if (Store.ilerletDone(date)) reward = false
-            Store.setIlerletDone(date)
-            if (reward) Store.log("ilerlet.com dersine katıldı")
-        } else {
-            val day = Store.day(date)
-            val b = day.blocks.getOrNull(Store.focusIdx)
-            kind = b?.kind ?: "tekrar"
-            if (b == null || b.done) reward = false
-            if (b != null && !b.done) {
-                b.done = true
-                if (b.kind == "odev") {
-                    val list = Store.homeworks()
-                    list.find { it.id == b.hw }?.let { it.blocksLeft = it.blocksLeft - 1 }
-                    Store.saveHomeworks(list.filter { it.blocksLeft > 0 })
-                }
-                if (hard) {
-                    val hl = Store.hard()
-                    val topic = Plan.topicText(day.topic(b.subj)).ifBlank { Store.lastTopic(b.subj) }
-                    hl.add(Block(b.subj, "zor", 25, note = if (topic.isNotBlank()) topic else "Zorlandığın konu"))
-                    Store.saveHard(hl)
-                    Store.log("${Plan.short(b.subj)}: zorlandım işaretlendi")
-                }
-                Store.saveDay(date, day)
-                if (day.blocks.all { it.done } && !day.bonus) {
-                    day.bonus = true
-                    Store.saveDay(date, day)
-                    dayCompleted(date)
-                }
-            }
-        }
-        if (reward) {
-            Store.balanceSec = Store.balanceSec + Plan.rewardMin(kind, focusMin()) * 60L
-            Store.xp = Store.xp + Plan.rewardXp(kind)
-        }
-        Store.inFocus = false
-        Store.focusEnd = 0L
-        Store.pausedRemain = 0L
-        show("home")
-        Sync.now()
-    }
-
-    private fun dayCompleted(date: LocalDate) {
-        Store.balanceSec = Store.balanceSec + 20 * 60L
-        val y = Store.key(date.minusDays(1))
-        Store.streak = if (Store.streakDate == y) Store.streak + 1 else 1
-        Store.streakDate = Store.key(date)
-        Store.log("Günün tüm blokları bitti, seri ${Store.streak} gün")
-        if (Store.streak % 7 == 0) {
-            Store.balanceSec = Store.balanceSec + 60 * 60L
-            Store.log("7 günlük seri bonusu: +60 dk")
-        }
-        toast("Günün tüm görevleri bitti: +20 dk bonus")
-    }
-
-    // ---------- Program düzenleme (veli) ----------
+    // ---------- Programımı düzenle ----------
 
     private fun planScreen(): View {
         val c = u.col()
@@ -635,11 +947,8 @@ class MainActivity : Activity() {
             if (Plan.needsEntry(dow)) Store.saveDay(today, day) else Plan.build(today)
             day = Store.day(today)
         }
-        c.put(u.title("Programı düzenle", 26), 0, u)
-        c.put(u.text("Veli modu. Bir dersi değiştirebilir, silebilir ya da yeni periyot ekleyebilirsin.", 13, C.MUTED), 6, u)
-        if (Plan.needsEntry(dow) && !day.entered) {
-            c.put(u.text("Bugünün konu girişi henüz yapılmadı. Eklediğin periyotlar giriş yapılınca programda kalır.", 13, C.ORANGE), 8, u)
-        }
+        c.put(u.title("Programımı düzenle", 26), 0, u)
+        c.put(u.text("Bir dersi değiştirebilir, silebilir ya da yeni periyot ekleyebilirsin.", 13, C.MUTED), 6, u)
         day.blocks.forEachIndexed { i, b ->
             val card = u.card()
             card.put(u.text(Plan.title(b, day), 15, if (b.done) C.MUTED else C.TEXT, true), 0, u)
@@ -647,7 +956,7 @@ class MainActivity : Activity() {
             card.put(u.text("${b.min} dk" + (if (b.done) " · tamamlandı" else "") + (if (active) " · şu an çalışılıyor" else ""), 12, C.MUTED), 4, u)
             if (!b.done) {
                 val r = u.row()
-                r.side(u.ghost("Dersi değiştir") { changeBlock(i, "plan") })
+                r.side(u.ghost("Dersi değiştir") { changeBlock(i) })
                 if (!active) r.side(u.ghost("Sil") { deleteBlock(i) }, 1f, 8, u)
                 card.put(r, 10, u)
             }
@@ -665,38 +974,17 @@ class MainActivity : Activity() {
         kind.background = u.shape(C.CARD, 10, C.LINE, 1)
         form.put(kind, 8, u)
         form.put(u.text("Süre", 12, C.MUTED), 10, u)
-        var minutes = 25
-        val opts = listOf(10, 25, 40, 50)
-        val row = u.row()
-        val btns = mutableListOf<TextView>()
-        fun paint() {
-            btns.forEachIndexed { i, t ->
-                val sel = opts[i] == minutes
-                t.background = if (sel) u.shape(C.LIME, 10) else u.shape(C.BG, 10, C.LINE, 1)
-                t.setTextColor(if (sel) C.BG else C.TEXT)
-            }
-        }
-        opts.forEachIndexed { i, m ->
-            val t = u.text("$m dk", 13, C.TEXT, true)
-            t.gravity = Gravity.CENTER
-            t.minHeight = u.dp(44)
-            t.setOnClickListener { minutes = m; paint() }
-            btns.add(t)
-            row.side(t, 1f, if (i == 0) 0 else 6, u)
-        }
-        paint()
-        form.put(row, 4, u)
+        var minutes = "25"
+        form.put(choiceRow(listOf("10", "25", "40", "50").map { it to "$it dk" }, { minutes }, { minutes = it }), 4, u)
         form.put(u.button("Periyodu ekle", C.LIME, C.BG) {
             val d = Store.day(today)
             val s = Plan.DERSLER[subj.selectedItemPosition]
             val k = Plan.KINDS[kind.selectedItemPosition].first
-            val nb = Block(s, k, minutes, hw = "veli", note = "Veli ekledi")
+            val nb = Block(s, k, minutes.toInt(), hw = "veli", note = "Sonradan eklendi")
             val firstMini = d.blocks.indexOfFirst { it.kind == "mini" && !it.done }
             if (firstMini >= 0) d.blocks.add(firstMini, nb) else d.blocks.add(nb)
             if (Store.inFocus && Store.focusDate == Store.key(today) && firstMini in 0..Store.focusIdx) Store.focusIdx = Store.focusIdx + 1
             Store.saveDay(today, d)
-            Store.log("Veli periyot ekledi: ${Plan.short(s)}, $minutes dk")
-            Sync.now()
             show("plan")
         }, 12, u)
         c.put(form, 16, u)
@@ -704,23 +992,21 @@ class MainActivity : Activity() {
         return page(c)
     }
 
-    private fun changeBlock(i: Int, back: String) {
+    private fun changeBlock(i: Int) {
         val names = Plan.DERSLER.map { Plan.short(it) }.toTypedArray()
         AlertDialog.Builder(this).setTitle("Hangi ders çalışılsın?").setItems(names) { _, si ->
             val kinds = Plan.KINDS.map { it.second }.toTypedArray()
             AlertDialog.Builder(this).setTitle("Ne yapılsın?").setItems(kinds) { _, ki ->
-                val date = if (back == "focus") Store.parse(Store.focusDate) else today
-                val d = Store.day(date)
-                val b = d.blocks.getOrNull(i) ?: return@setItems
-                val old = Plan.short(b.subj)
-                if (!b.hw.startsWith("veli")) b.hw = "veli:" + b.subj + "|" + b.kind
-                b.subj = Plan.DERSLER[si]
-                b.kind = Plan.KINDS[ki].first
-                b.note = "Veli değiştirdi"
-                Store.saveDay(date, d)
-                Store.log("Veli dersi değiştirdi: $old yerine ${Plan.short(b.subj)}")
-                Sync.now()
-                show(back)
+                val d = Store.day(today)
+                val b = d.blocks.getOrNull(i)
+                if (b != null) {
+                    if (!b.hw.startsWith("veli")) b.hw = "veli:" + b.subj + "|" + b.kind
+                    b.subj = Plan.DERSLER[si]
+                    b.kind = Plan.KINDS[ki].first
+                    b.note = "Değiştirildi"
+                    Store.saveDay(today, d)
+                }
+                show(screen)
             }.show()
         }.show()
     }
@@ -729,19 +1015,211 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Bu periyot silinsin mi?")
             .setPositiveButton("Sil") { _, _ ->
                 val d = Store.day(today)
-                val b = d.blocks.getOrNull(i) ?: return@setPositiveButton
-                if (!b.hw.startsWith("veli")) {
-                    val skip = d.topics.optString("#skip", "")
-                    d.topics.put("#skip", skip + "," + b.subj + "|" + b.kind)
+                val b = d.blocks.getOrNull(i)
+                if (b != null) {
+                    if (!b.hw.startsWith("veli")) {
+                        val skip = d.topics.optString("#skip", "")
+                        d.topics.put("#skip", skip + "," + b.subj + "|" + b.kind)
+                    }
+                    d.blocks.removeAt(i)
+                    if (Store.inFocus && Store.focusDate == Store.key(today) && Store.focusIdx > i) Store.focusIdx = Store.focusIdx - 1
+                    Store.saveDay(today, d)
                 }
-                d.blocks.removeAt(i)
-                if (Store.inFocus && Store.focusDate == Store.key(today) && Store.focusIdx > i) Store.focusIdx = Store.focusIdx - 1
-                Store.saveDay(today, d)
-                Store.log("Veli periyodu sildi: ${Plan.short(b.subj)}")
-                Sync.now()
                 show("plan")
             }
             .setNegativeButton("Vazgeç", null).show()
+    }
+
+    // ---------- Odak ----------
+
+    private fun startSolo(idx: Int) {
+        val day = Store.day(today)
+        val b = day.blocks.getOrNull(idx) ?: return
+        Store.focusIdx = idx
+        Store.focusDate = Store.key(today)
+        Store.focusKind = "blok"
+        Store.pausedRemain = 0L
+        Store.focusStart = Store.now()
+        Store.focusEnd = Store.now() + b.min * 60_000L
+        Store.inFocus = true
+        Net.sync()
+        show("focus")
+    }
+
+    private fun startIlerlet() {
+        val mins = java.time.Duration.between(LocalTime.now(), LocalTime.of(21, 20)).toMinutes().coerceIn(30L, 140L)
+        Store.focusIdx = -1
+        Store.focusDate = Store.key(today)
+        Store.focusKind = "ilerlet"
+        Store.pausedRemain = 0L
+        Store.focusStart = Store.now()
+        Store.focusEnd = Store.now() + mins * 60_000L
+        Store.inFocus = true
+        show("focus")
+    }
+
+    private fun focusBlock(): Block? =
+        if (Store.focusKind == "ilerlet") null
+        else Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)
+
+    private fun focusScreen(): View {
+        val c = u.col()
+        c.gravity = Gravity.CENTER_HORIZONTAL
+        val b = focusBlock()
+        val day = Store.day(Store.parse(Store.focusDate))
+        val subject = when {
+            Store.focusKind == "ilerlet" -> "ilerlet.com dersi"
+            b != null -> Plan.short(b.subj)
+            else -> "Serbest çalışma"
+        }
+        val sub = if (b != null) Plan.title(b, day).substringAfter(" · ", "") else ""
+        val total = (Store.focusEnd - Store.focusStart).coerceAtLeast(60_000L)
+
+        val pill = u.chip(if (Store.focusKind == "oda") "${Store.partnerName} ile birlikte" else "Odak", C.CARD, C.LIME)
+        c.put(pill, 0, u, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val t = u.title(subject, 26)
+        t.gravity = Gravity.CENTER
+        c.put(t, 18, u)
+        if (sub.isNotBlank()) {
+            val s2 = u.text(sub, 15, C.MUTED)
+            s2.gravity = Gravity.CENTER
+            c.put(s2, 4, u)
+        }
+
+        val ringBox = FrameLayout(this)
+        val ring = RingView(this)
+        ringBox.addView(ring, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val time = u.title("00:00", 56)
+        time.gravity = Gravity.CENTER
+        ringBox.addView(time, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val rlp = LinearLayout.LayoutParams(u.dp(250), u.dp(250))
+        rlp.topMargin = u.dp(20)
+        c.addView(ringBox, rlp)
+
+        if (Store.focusKind == "oda") {
+            val p = partnerToday()
+            val f = p?.optJSONObject("focus")
+            val on = f != null && f.optBoolean("on")
+            val txt = if (on) "${Store.partnerName} de odakta: ${f?.optString("subj")}" else "${Store.partnerName} henüz katılmadı"
+            val pc = u.card()
+            pc.put(u.text(txt, 14, if (on) C.LIME else C.SOFT, true), 0, u)
+            c.put(pc, 20, u)
+        }
+        val tip = u.card(C.BG, C.TRACK)
+        tip.put(u.text("Telefonu ters çevir. Bitince sohbet ve mola açılır.", 13, C.SOFT), 0, u)
+        c.put(tip, 12, u)
+
+        if (Store.focusKind != "oda") {
+            val paused = Store.pausedRemain > 0L
+            c.put(u.ghost(if (paused) "Devam et" else "Yemek molası") {
+                if (Store.pausedRemain > 0L) {
+                    Store.focusEnd = Store.now() + Store.pausedRemain
+                    Store.pausedRemain = 0L
+                } else {
+                    Store.pausedRemain = (Store.focusEnd - Store.now()).coerceAtLeast(1000L)
+                    Store.focusEnd = 0L
+                }
+                show("focus")
+            }, 18, u)
+        }
+        c.put(u.link("Odağı bitir") {
+            AlertDialog.Builder(this).setTitle("Odak bitirilsin mi?")
+                .setMessage("Bu blok tamamlanmış sayılmaz.")
+                .setPositiveButton("Bitir") { _, _ ->
+                    Store.inFocus = false
+                    Store.focusEnd = 0L
+                    Store.pausedRemain = 0L
+                    Net.sync()
+                    show("home")
+                }
+                .setNegativeButton("Devam", null).show()
+        }, 8, u)
+
+        val tick = object : Runnable {
+            override fun run() {
+                val left = if (Store.pausedRemain > 0L) Store.pausedRemain else Store.focusEnd - Store.now()
+                if (left <= 0L && Store.pausedRemain <= 0L) {
+                    show("finished")
+                    return
+                }
+                time.text = mmss(left)
+                ring.progress = 1f - left.toFloat() / total.toFloat()
+                h.postDelayed(this, 1000)
+            }
+        }
+        ticker = tick
+        tick.run()
+        return page(c)
+    }
+
+    private fun stopTicker() {
+        ticker?.let { h.removeCallbacks(it) }
+        ticker = null
+    }
+
+    private fun finishedScreen(): View {
+        val c = u.col()
+        c.gravity = Gravity.CENTER_HORIZONTAL
+        val b = focusBlock()
+        c.put(u.space(60), 0, u)
+        val t = u.title("Bitti", 32)
+        t.gravity = Gravity.CENTER
+        c.put(t, 0, u)
+        val mins = ((Store.focusEnd - Store.focusStart) / 60_000L).coerceAtLeast(1L)
+        val extra = if (Store.focusKind == "oda") " Şimdi 5 dakika mola, sohbet açık." else ""
+        val s = u.text("$mins dakika odaklandın.$extra", 16, C.SOFT)
+        s.gravity = Gravity.CENTER
+        c.put(s, 10, u)
+        if (b == null || b.kind == "mini") {
+            c.put(u.button("Tamam", C.LIME, C.BG) { complete(false) }, 40, u)
+        } else {
+            val q = u.text("Bu konu nasıldı?", 15, C.TEXT, true)
+            q.gravity = Gravity.CENTER
+            c.put(q, 40, u)
+            c.put(u.button("Anladım", C.TEXT, C.BG) { complete(false) }, 12, u)
+            c.put(u.button("Zorlandım", C.ORANGE_DARK, C.ORANGE) { complete(true) }, 10, u)
+            val note = u.text("Zorlandım dersen bu konu cumartesi tekrar gelir. ${Store.partnerName}'den yardım da isteyebilirsin.", 12, C.MUTED)
+            note.gravity = Gravity.CENTER
+            c.put(note, 10, u)
+        }
+        return page(c)
+    }
+
+    private fun complete(hard: Boolean) {
+        val date = Store.parse(Store.focusDate)
+        val mins = ((Store.focusEnd - Store.focusStart) / 60_000L).coerceAtLeast(1L)
+        val kind = Store.focusKind
+        var label = "Serbest çalışma"
+        if (kind == "ilerlet") {
+            Store.setIlerletDone(date)
+            label = "ilerlet.com dersi"
+        } else {
+            val day = Store.day(date)
+            val b = day.blocks.getOrNull(Store.focusIdx)
+            if (b != null && !b.done) {
+                b.done = true
+                label = Plan.short(b.subj)
+                if (b.kind == "odev") {
+                    val list = Store.homeworks()
+                    list.find { it.id == b.hw }?.let { it.blocksLeft = it.blocksLeft - 1 }
+                    Store.saveHomeworks(list.filter { it.blocksLeft > 0 })
+                }
+                if (hard) {
+                    val hl = Store.hard()
+                    val topic = Plan.topicText(day.topic(b.subj)).ifBlank { Store.lastTopic(b.subj) }
+                    hl.add(Block(b.subj, "zor", 25, note = if (topic.isNotBlank()) topic else "Zorlandığın konu"))
+                    Store.saveHard(hl)
+                }
+                Store.saveDay(date, day)
+            }
+        }
+        Net.add("u_${Store.me}_min_" + Store.key(date), mins)
+        Net.message("bitirdi: $label ($mins dk)" + (if (hard) " · zorlandı" else ""), "system")
+        Store.inFocus = false
+        Store.focusEnd = 0L
+        Store.pausedRemain = 0L
+        Net.sync()
+        show(if (kind == "oda") "chat" else "home")
     }
 
     // ---------- Program ----------
@@ -749,7 +1227,11 @@ class MainActivity : Activity() {
     private fun programScreen(): View {
         val c = u.col()
         c.put(u.title("Haftalık program", 28), 0, u)
-        c.put(u.text("Önce o gün okulda işlenen dersin tekrarı, sonra ertesi günün hazırlığı. Ödev varsa ödev blokları önce gelir.", 13, C.MUTED), 6, u)
+        if (Store.school == "10b") {
+            c.put(u.text("Önce o gün okulda işlenen dersin tekrarı, sonra ertesi günün hazırlığı. Ödev varsa ödev blokları önce gelir.", 13, C.MUTED), 6, u)
+        } else {
+            c.put(u.text("Programın ödevlerinden ve eklediğin periyotlardan oluşur.", 13, C.MUTED), 6, u)
+        }
         val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
         for (i in 0 until 7) {
             val d = monday.plusDays(i.toLong())
@@ -757,19 +1239,19 @@ class MainActivity : Activity() {
             val isToday = d == today
             val card = if (dow == 6) u.card(C.LIME_DARK) else u.card(C.CARD, if (isToday) C.LIME else 0)
             val top = u.row()
-            val name = Plan.dayName(d) + (if (isToday) " · bugün" else "") + (if (dow == 6) " · eksik kapatma" else "")
-            top.side(u.text(name, 15, if (dow == 6) C.LIME else C.TEXT, true))
-            top.addView(u.text(when {
-                Plan.isIlerletDay(dow) -> "17:00 · ilerlet 19:00"
-                dow == 5 -> "17:00 · sonra serbest"
-                dow == 6 -> "saati sen seç"
-                else -> "hafif gün"
-            }, 12, if (Plan.isIlerletDay(dow)) C.BLUE else C.MUTED))
+            val nm = Plan.dayName(d) + (if (isToday) " · bugün" else "") + (if (dow == 6) " · eksik kapatma" else "")
+            top.side(u.text(nm, 15, if (dow == 6) C.LIME else C.TEXT, true))
+            if (Plan.isIlerletDay(dow)) top.addView(u.text("ilerlet 19:00", 12, C.BLUE))
             card.addView(top)
             val built = Store.day(d)
-            val items = if (built.exists && built.blocks.isNotEmpty()) built.blocks.map { Plan.title(it, built) + if (it.done) " (tamam)" else "" }
-            else if (dow == 6) listOf("Haftadan kalan bloklar", "Zorlandım denen konular", "Matematik soru çözümü")
-            else Plan.template(dow).map { Plan.short(it.subj) + " · " + (if (it.kind == "mini") "${it.min} dk" else Plan.kindName(it.kind)) }
+            val items: List<String> = if (built.exists && built.blocks.isNotEmpty()) {
+                built.blocks.map { Plan.title(it, built) + if (it.done) " (tamam)" else "" }
+            } else if (dow == 6) {
+                listOf("Haftadan kalan bloklar", "Zorlandım denen konular")
+            } else {
+                Plan.template(dow).map { Plan.short(it.subj) + " · " + (if (it.kind == "mini") "${it.min} dk" else Plan.kindName(it.kind)) }
+            }
+            if (items.isEmpty()) card.put(u.text("· Ödev ve periyotlar", 13, C.MUTED), 4, u)
             for (s in items) card.put(u.text("· $s", 13, C.SOFT), 4, u)
             c.put(card, 10, u)
         }
@@ -780,399 +1262,77 @@ class MainActivity : Activity() {
                 c.put(u.text("· ${Plan.short(hw.subj)}: ${hw.desc.ifBlank { "ödev" }} · teslim ${Plan.dayName(Store.parse(hw.due))} · ${hw.blocksLeft} blok", 13, C.SOFT), 6, u)
             }
         }
-        val carry = Store.carry().size
-        val hard = Store.hard().size
-        c.put(u.text("Cumartesiye bekleyen: $carry eksik blok, $hard zorlanılan konu", 13, C.MUTED), 16, u)
+        c.put(u.text("Cumartesiye bekleyen: ${Store.carry().size} eksik blok, ${Store.hard().size} zorlanılan konu", 13, C.MUTED), 16, u)
         return page(c, "program")
-    }
-
-    // ---------- Ödüller ----------
-
-    private fun rewardsScreen(): View {
-        val c = u.col()
-        c.put(u.title("Ödüller", 28), 0, u)
-        val xp = Store.xp
-        val level = xp / 300 + 1
-        val lv = u.card()
-        val lr = u.row()
-        lr.side(u.text("Seviye $level", 14, C.MUTED))
-        lr.addView(u.text("${xp % 300} / 300 XP", 13, C.MUTED))
-        lv.addView(lr)
-        lv.put(u.bar((xp % 300) / 300f), 10, u)
-        c.put(lv, 16, u)
-        c.put(balanceCard(), 12, u)
-
-        c.put(u.text("Nasıl kazanırsın", 15, C.TEXT, true), 18, u)
-        val rules = listOf(
-            "25 dk odak bloğu" to "+${Store.rewardPerBlock} dk",
-            "Günün tüm blokları" to "+20 dk bonus",
-            "ilerlet.com dersi" to "+20 dk",
-            "7 günlük seri" to "+60 dk",
-            "Süre bitince eFootball ek süresi" to "10 dk, eksiye",
-            "Odaktan kaçış denemesi" to "−5 dk"
-        )
-        for ((k, v) in rules) {
-            val r = u.row()
-            r.background = u.shape(C.CARD, 12)
-            r.setPadding(u.dp(14), u.dp(12), u.dp(14), u.dp(12))
-            r.side(u.text(k, 14))
-            r.addView(u.text(v, 14, if (v.startsWith("−") || v.contains("eksi")) C.ORANGE else C.LIME, true))
-            c.put(r, 8, u)
-        }
-
-        c.put(u.text("Son 7 gün", 15, C.TEXT, true), 20, u)
-        val week = (6 downTo 0).map { today.minusDays(it.toLong()) }
-        val mins = week.map { d -> Store.day(d).blocks.filter { it.done }.sumOf { it.min } }
-        val max = maxOf(1, mins.maxOrNull() ?: 1)
-        val chart = u.row()
-        chart.gravity = Gravity.BOTTOM
-        week.forEachIndexed { i, d ->
-            val colm = u.col()
-            colm.gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
-            val barV = View(this)
-            barV.background = u.shape(if (mins[i] > 0) C.LIME else C.TRACK, 8)
-            val hgt = if (mins[i] > 0) (u.dp(100) * mins[i] / max).coerceAtLeast(u.dp(8)) else u.dp(8)
-            colm.addView(barV, LinearLayout.LayoutParams(u.dp(28), hgt))
-            val lbl = u.text(Plan.dayName(d).take(2), 12, C.MUTED)
-            lbl.gravity = Gravity.CENTER
-            colm.put(lbl, 6, u)
-            chart.side(colm)
-        }
-        chart.minimumHeight = u.dp(130)
-        c.put(chart, 10, u)
-
-        val total = week.sumOf { d -> Store.day(d).blocks.filter { it.done }.sumOf { it.min } }
-        val esc = week.sumOf { Store.escapes(it) }
-        c.put(u.text("Rozetler", 15, C.TEXT, true), 20, u)
-        val badges = u.row()
-        badges.side(badge("${Store.streak} gün seri", Store.streak >= 3))
-        badges.side(badge("${total / 60} saat odak", total >= 300), 1f, 8, u)
-        badges.side(badge("Kaçışsız hafta", esc == 0 && total > 0), 1f, 8, u)
-        c.put(badges, 8, u)
-        return page(c, "rewards")
-    }
-
-    private fun badge(s: String, on: Boolean): View {
-        val t = u.text(s, 12, if (on) C.LIME else C.MUTED, on)
-        t.gravity = Gravity.CENTER
-        t.setPadding(u.dp(6), u.dp(14), u.dp(6), u.dp(14))
-        t.background = u.shape(C.BG, 14, if (on) C.LIME else C.LINE, 1)
-        return t
-    }
-
-    // ---------- Veli paneli ----------
-
-    private fun parentScreen(): View {
-        val c = u.col()
-        c.put(u.text("Veli paneli · son 7 gün", 13, C.MUTED), 0, u)
-        c.put(u.title("${Store.name} nasıl gidiyor?"), 4, u)
-        val week = (6 downTo 0).map { today.minusDays(it.toLong()) }
-        val days = week.map { Store.day(it) }
-        val focusMin = days.sumOf { d -> d.blocks.filter { it.done }.sumOf { it.min } }
-        val doneB = days.sumOf { d -> d.blocks.count { it.done } }
-        val allB = days.sumOf { it.blocks.size }
-        val esc = week.sumOf { Store.escapes(it) }
-        val ilr = week.count { Store.ilerletDone(it) }
-        val ilrDays = week.count { Plan.isIlerletDay(it.dayOfWeek.value) && !it.isAfter(today) }
-
-        val g1 = u.row(); g1.side(stat("Odak süresi", "${focusMin / 60} sa ${focusMin % 60} dk")); g1.side(stat("Biten blok", "$doneB / $allB"), 1f, 10, u)
-        val g2 = u.row(); g2.side(stat("Kaçış denemesi", "$esc", esc > 0)); g2.side(stat("ilerlet.com", "$ilr / $ilrDays ders"), 1f, 10, u)
-        c.put(g1, 16, u); c.put(g2, 10, u)
-
-        val subj = mutableMapOf<String, Int>()
-        days.forEach { d -> d.blocks.filter { it.done }.forEach { subj[it.subj] = (subj[it.subj] ?: 0) + it.min } }
-        val sc = u.card()
-        sc.put(u.text("Derslere göre", 15, C.TEXT, true), 0, u)
-        if (subj.isEmpty()) sc.put(u.text("Henüz tamamlanan blok yok.", 13, C.MUTED), 8, u)
-        val maxS = maxOf(1, subj.values.maxOrNull() ?: 1)
-        for ((s, m) in subj.entries.sortedByDescending { it.value }) {
-            val r = u.row()
-            r.addView(u.text(Plan.short(s), 13), LinearLayout.LayoutParams(u.dp(90), ViewGroup.LayoutParams.WRAP_CONTENT))
-            r.side(u.bar(m.toFloat() / maxS, C.BLUE))
-            r.addView(u.text("  $m dk", 12, C.MUTED))
-            sc.put(r, 10, u)
-        }
-        c.put(sc, 12, u)
-
-        c.put(u.text("Ayarlar", 15, C.TEXT, true), 20, u)
-        c.put(u.ghost("Bonus süre ver (+15 dk)") {
-            Store.balanceSec = Store.balanceSec + 15 * 60L; Store.log("Veli 15 dk bonus verdi"); toast("+15 dk eklendi")
-        }, 8, u)
-        c.put(u.ghost("Telefonu ekran kapanana kadar serbest bırak") { Auth.freePhone(this) }, 8, u)
-        c.put(u.ghost("Bugünkü programı düzenle") { show("plan") }, 8, u)
-        c.put(u.ghost(if (Store.bioOn) "Parmak izi girişi: açık (kapat)" else "Parmak izi girişi: kapalı (aç)") {
-            if (Store.bioOn) {
-                Store.bioOn = false
-                show("parent")
-            } else {
-                AlertDialog.Builder(this)
-                    .setTitle("Parmak izi girişi")
-                    .setMessage("Android hangi parmağın okutulduğunu uygulamaya söylemez. Bu telefonda kayıtlı her parmak izi veli girişini açar.\n\nAbdullah'ın parmak izi bu telefonda kayıtlıysa onu Ayarlar > Güvenlik > Parmak izleri bölümünden silmeden bunu açma. Şifre her zaman çalışmaya devam eder.")
-                    .setPositiveButton("Anladım, aç") { _, _ -> Store.bioOn = true; Store.log("Parmak izi girişi açıldı"); show("parent") }
-                    .setNegativeButton("Vazgeç", null)
-                    .show()
-            }
-        }, 8, u)
-        c.put(u.ghost("Eğlence uygulamalarını seç (${Store.funApps.size})") { pickerMode = "fun"; show("picker") }, 8, u)
-        c.put(u.ghost("Odakta izinli ek uygulamalar (${Store.extraAllowed.size})") { pickerMode = "allow"; show("picker") }, 8, u)
-        c.put(u.ghost("Ödül oranı: 25 dk = ${Store.rewardPerBlock} dk") {
-            Store.rewardPerBlock = when (Store.rewardPerBlock) { 5 -> 10; 10 -> 15; else -> 5 }
-            show("parent")
-        }, 8, u)
-        c.put(u.ghost("Ayarları 10 dakika aç") {
-            Store.settingsUntil = System.currentTimeMillis() + 10 * 60_000L; toast("Ayarlar 10 dakika açık")
-        }, 8, u)
-        c.put(u.ghost("Ödevleri yönet (${Store.homeworks().size})") { manageHomework() }, 8, u)
-        c.put(u.ghost("Veli şifresini değiştir") { changePin() }, 8, u)
-
-        c.put(u.text("Bilgisayar bağlantısı", 15, C.TEXT, true), 20, u)
-        val pc = u.card()
-        val fmt = java.time.format.DateTimeFormatter.ofPattern("dd.MM HH:mm")
-        fun ts(ms: Long): String = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()).format(fmt)
-        if (Sync.paired()) {
-            pc.put(u.text(if (Store.syncLast > 0L) "Son eşitleme: " + ts(Store.syncLast) else "Henüz eşitlenmedi", 13, C.SOFT), 0, u)
-            if (Store.syncErr.isNotBlank()) pc.put(u.text("Hata: " + Store.syncErr, 13, C.ORANGE), 4, u)
-            pc.put(u.text(if (Store.pcSeen > 0L) "Bilgisayar son görülme: " + ts(Store.pcSeen) else "Bilgisayar henüz bağlanmadı", 13, C.SOFT), 4, u)
-        } else {
-            pc.put(u.text("Bilgisayar sürümüyle aynı bakiye ve programı kullanmak için sunucu adresini ve aile kodunu gir.", 13, C.SOFT), 0, u)
-        }
-        val url = u.input("Sunucu adresi (/exec ile biter)", Store.syncUrl)
-        val key = u.input("Aile kodu", Store.syncKey)
-        pc.put(url, 10, u)
-        pc.put(key, 8, u)
-        pc.put(u.ghost(if (Sync.paired()) "Bağlantıyı güncelle" else "Eşleştir") {
-            val first = !Sync.paired()
-            Store.syncUrl = url.text.toString().trim()
-            Store.syncKey = key.text.toString().trim()
-            if (first && Sync.paired()) Store.uploadAll()
-            Sync.now()
-            toast("Eşitleme başlatıldı")
-            h.postDelayed({ if (screen == "parent") show("parent") }, 4000)
-        }, 10, u)
-        c.put(pc, 8, u)
-
-        c.put(u.text("Son olaylar", 15, C.TEXT, true), 20, u)
-        val logs = Store.logs().take(25)
-        if (logs.isEmpty()) c.put(u.text("Henüz kayıt yok.", 13, C.MUTED), 6, u)
-        for ((t, x) in logs) {
-            val r = u.row()
-            r.addView(u.text(t, 12, C.MUTED), LinearLayout.LayoutParams(u.dp(86), ViewGroup.LayoutParams.WRAP_CONTENT))
-            r.side(u.text(x, 13, C.SOFT))
-            c.put(r, 6, u)
-        }
-        c.put(u.link("Paneli kapat") { parentOk = false; show("home") }, 12, u)
-        return page(c, "parent")
-    }
-
-    private fun stat(label: String, value: String, warn: Boolean = false): View {
-        val c = u.card()
-        c.put(u.text(label, 12, C.MUTED), 0, u)
-        c.put(u.text(value, 20, if (warn) C.ORANGE else C.TEXT, true), 4, u)
-        return c
-    }
-
-    private fun manageHomework() {
-        val list = Store.homeworks()
-        if (list.isEmpty()) { toast("Kayıtlı ödev yok"); return }
-        val labels = list.map { "${Plan.short(it.subj)} · ${it.desc.ifBlank { "ödev" }} (${it.blocksLeft} blok)" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Silmek istediğin ödeve dokun")
-            .setItems(labels) { _, which ->
-                val l = Store.homeworks()
-                if (which in l.indices) {
-                    Store.log("Veli ödevi sildi: ${Plan.short(l[which].subj)}")
-                    l.removeAt(which)
-                    Store.saveHomeworks(l)
-                    if (Store.day(today).entered) Plan.build(today)
-                }
-                show("parent")
-            }
-            .setNegativeButton("Kapat", null)
-            .show()
-    }
-
-    private fun changePin() {
-        val e = u.input("Yeni şifre (en az 4 rakam)", numeric = true)
-        val box = u.col(20); box.addView(e)
-        AlertDialog.Builder(this).setTitle("Yeni veli şifresi").setView(box)
-            .setPositiveButton("Kaydet") { _, _ ->
-                val p = e.text.toString()
-                if (p.length >= 4) { Store.pin = p; toast("Şifre değişti") } else toast("En az 4 rakam olmalı")
-            }
-            .setNegativeButton("Vazgeç", null).show()
-    }
-
-    // ---------- Uygulama seçici ----------
-
-    private fun pickerScreen(): View {
-        val c = u.col()
-        val fun_ = pickerMode == "fun"
-        c.put(u.title(if (fun_) "Eğlence uygulamaları" else "Odakta izinli uygulamalar", 24), 0, u)
-        c.put(u.text(
-            if (fun_) "Seçilen uygulamalar sadece kazanılmış süreyle açılır. Oyunları ve sosyal medyayı seç."
-            else "Seçilen uygulamalar odak sırasında da açık kalır (ör. ilerlet.com uygulaması, sözlük).",
-            13, C.MUTED), 6, u)
-        val pm = packageManager
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(i, 0)
-            .map { Pair(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
-            .filter { it.first != packageName }
-            .distinctBy { it.first }
-            .sortedBy { it.second.lowercase(Plan.TR) }
-        val current = if (fun_) Store.funApps else Store.extraAllowed
-        val boxes = mutableListOf<Pair<String, CheckBox>>()
-        for ((pkg, label) in apps) {
-            val cb = CheckBox(this)
-            cb.text = label
-            cb.setTextColor(C.TEXT)
-            cb.textSize = 15f
-            cb.isChecked = pkg in current
-            cb.minHeight = u.dp(48)
-            cb.buttonTintList = android.content.res.ColorStateList.valueOf(C.LIME)
-            boxes.add(Pair(pkg, cb))
-            c.put(cb, 2, u)
-        }
-        c.put(u.button("Kaydet", C.LIME, C.BG) {
-            val sel = boxes.filter { it.second.isChecked }.map { it.first }.toSet()
-            if (fun_) Store.funApps = sel else Store.extraAllowed = sel
-            Store.log(if (fun_) "Eğlence uygulamaları güncellendi (${sel.size})" else "İzinli uygulamalar güncellendi (${sel.size})")
-            show(if (Store.setupDone) "parent" else "setup")
-        }, 16, u)
-        return page(c)
     }
 
     // ---------- Kurulum ----------
 
-    private fun adminOn(): Boolean {
-        val dpm = getSystemService(DEVICE_POLICY_SERVICE) as DevicePolicyManager
-        return dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))
-    }
-
-    private fun batteryOk(): Boolean {
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        return pm.isIgnoringBatteryOptimizations(packageName)
-    }
-
-    private fun notifOk(): Boolean =
-        Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-
     private fun setupScreen(): View {
         val c = u.col()
-        c.put(u.title("Odak kurulumu", 28), 0, u)
-        c.put(u.text("Bu adımları veli yapmalı. Hepsi bir kere yapılır.", 14, C.MUTED), 6, u)
+        c.put(u.title(if (Store.setupDone) "Ayarlar" else "Odak · Birlikte", 28), 0, u)
+        c.put(u.text("Abdullah ve Cemre birlikte çalışsın: ortak odak odası, sohbet, soru yarışması.", 14, C.MUTED), 6, u)
 
-        // 1. Veli şifresi
-        val s1 = step(1, "Veli şifresi", Store.pin.isNotEmpty())
-        if (Store.pin.isEmpty()) {
-            val p1 = u.input("Şifre (en az 4 rakam)", numeric = true)
-            val p2 = u.input("Şifre tekrar", numeric = true)
-            s1.put(p1, 10, u); s1.put(p2, 8, u)
-            s1.put(u.ghost("Şifreyi kaydet") {
-                val a = p1.text.toString(); val b = p2.text.toString()
-                when {
-                    a.length < 4 -> toast("En az 4 rakam olmalı")
-                    a != b -> toast("Şifreler aynı değil")
-                    else -> { Store.pin = a; show("setup") }
+        c.put(u.text("Sen kimsin?", 14, C.TEXT, true), 20, u)
+        var me = Store.me
+        c.put(choiceRow(listOf("abdullah" to "Abdullah", "cemre" to "Cemre"), { me }, { me = it }, size = 16), 8, u)
+
+        c.put(u.text("Ders programı", 14, C.TEXT, true), 20, u)
+        var school = Store.school
+        c.put(choiceRow(listOf("10b" to "10-B programı", "none" to "Programsız"), { school }, { school = it }, size = 14), 8, u)
+        c.put(u.text("10-B: Ankara Atatürk Lisesi 10-B ders programına göre otomatik plan. Programsız: sadece ödevler ve eklediğin periyotlar.", 12, C.MUTED), 6, u)
+
+        val ilr = CheckBox(this)
+        ilr.text = "ilerlet.com derslerim var (Pzt–Prş 19:00)"
+        ilr.setTextColor(C.TEXT)
+        ilr.isChecked = if (Store.setupDone) Store.ilerlet else true
+        ilr.buttonTintList = android.content.res.ColorStateList.valueOf(C.LIME)
+        c.put(ilr, 12, u)
+
+        c.put(u.text("Sunucu", 14, C.TEXT, true), 20, u)
+        val url = u.input("Sunucu adresi (/exec ile biter)", Store.url)
+        val code = u.input("Oda kodu", Store.code)
+        c.put(url, 8, u)
+        c.put(code, 8, u)
+        c.put(u.text("İki telefona da aynı adres ve kod girilir.", 12, C.MUTED), 6, u)
+
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            c.put(u.ghost("Bildirimlere izin ver (mesaj ve davetler için)") {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+            }, 16, u)
+        }
+
+        c.put(u.button(if (Store.setupDone) "Kaydet" else "Başla", C.LIME, C.BG) {
+            if (url.text.isBlank() || code.text.isBlank()) {
+                toast("Sunucu adresi ve oda kodu gerekli")
+            } else {
+                val first = !Store.setupDone
+                val changedMe = Store.me != me
+                Store.me = me
+                Store.school = school
+                Store.ilerlet = ilr.isChecked
+                Store.url = url.text.toString().trim()
+                Store.code = code.text.toString().trim()
+                if (changedMe) {
+                    Store.lastMsgId = 0L
+                    Store.msgs = JSONArray()
                 }
-            }, 10, u)
-        }
-        c.put(s1, 16, u)
-
-        // 2. Erişilebilirlik
-        val on = GuardService.isOn(this)
-        val s2 = step(2, "Odak korumasını aç", on)
-        if (!on) {
-            s2.put(u.text("Açılan ekranda Yüklü uygulamalar > Odak'a gir ve aç.\n\nSeçenek gri ve açılmıyorsa: Ayarlar > Uygulamalar > Odak > sağ üstteki üç nokta > Kısıtlanmış ayarlara izin ver. Sonra tekrar dene.", 13, C.SOFT), 8, u)
-            s2.put(u.ghost("Erişilebilirlik ayarlarını aç") {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }, 10, u)
-            s2.put(u.ghost("Odak uygulama bilgisini aç") {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            }, 8, u)
-        }
-        c.put(s2, 12, u)
-
-        // 3. Cihaz yöneticisi
-        val ad = adminOn()
-        val s3 = step(3, "Silinmeye karşı koru", ad)
-        if (!ad) {
-            s3.put(u.text("Odak veli izni olmadan silinemesin diye cihaz yöneticisi olarak etkinleştir.", 13, C.SOFT), 8, u)
-            s3.put(u.ghost("Cihaz yöneticisini etkinleştir") {
-                val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
-                i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this, AdminReceiver::class.java))
-                i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Odak'ın veli izni olmadan silinmesini engeller.")
-                startActivity(i)
-            }, 10, u)
-        }
-        c.put(s3, 12, u)
-
-        // 4. Bildirim ve pil
-        val ok4 = notifOk() && batteryOk()
-        val s4 = step(4, "Bildirimler ve pil ayarı", ok4)
-        if (!ok4) {
-            s4.put(u.text("Samsung pil tasarrufu Odak'ı kapatmasın diye bu iki izni ver.", 13, C.SOFT), 8, u)
-            if (!notifOk()) s4.put(u.ghost("Bildirim izni ver") {
-                if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-            }, 10, u)
-            if (!batteryOk()) s4.put(u.ghost("Pil kısıtlamasını kaldır") {
-                try {
-                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-                } catch (e: Exception) {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                }
-            }, 8, u)
-        }
-        c.put(s4, 12, u)
-
-        // 5. Eğlence uygulamaları
-        val n = Store.funApps.size
-        val s5 = step(5, "Eğlence uygulamalarını seç", n > 0)
-        s5.put(u.text(if (n > 0) "$n uygulama seçildi. Bunlar sadece kazanılmış süreyle açılır." else "Oyunları ve sosyal medyayı seç. Bunlar sadece kazanılmış süreyle açılır.", 13, C.SOFT), 8, u)
-        s5.put(u.ghost(if (n > 0) "Seçimi değiştir" else "Uygulamaları seç") { pickerMode = "fun"; show("picker") }, 10, u)
-        c.put(s5, 12, u)
-
-        val ready = Store.pin.isNotEmpty() && on && ad
-        c.put(u.button(if (ready) "Kurulumu bitir" else "Önce 1, 2 ve 3. adımları tamamla", if (ready) C.LIME else C.TRACK, if (ready) C.BG else C.MUTED) {
-            if (ready) {
                 Store.setupDone = true
-                Store.balanceSec = Store.balanceSec + 15 * 60L
-                Store.log("Kurulum tamamlandı")
+                if (first) Net.message("Odak'a katıldı", "system")
+                Net.sync()
                 show("home")
             }
-        }, 20, u)
-        return page(c)
-    }
-
-    private fun step(n: Int, title: String, done: Boolean): LinearLayout {
-        val card = u.card(C.CARD, if (done) C.LIME else 0)
-        val r = u.row()
-        r.side(u.text("$n. $title", 16, C.TEXT, true))
-        r.addView(u.text(if (done) "Tamam" else "Bekliyor", 13, if (done) C.LIME else C.MUTED, true))
-        card.addView(r)
-        return card
-    }
-
-    private fun guardOffScreen(): View {
-        if (Store.guardOffAt == 0L) {
-            Store.guardOffAt = System.currentTimeMillis()
-            Store.log("Koruma kapalı bulundu")
-        }
-        val c = u.col()
-        c.put(u.space(40), 0, u)
-        c.put(u.title("Odak koruması kapalı", 28), 0, u)
-        c.put(u.text("Program ve ödüller koruma açıkken çalışır. Bu durum veli panelinde görünür.", 15, C.SOFT), 10, u)
-        c.put(u.button("Korumayı aç", C.LIME, C.BG) {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }, 24, u)
+        }, 22, u)
+        if (Store.setupDone) c.put(u.link("Geri") { show("home") }, 4, u)
         return page(c)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when (screen) {
-            "focus", "finished", "setup", "guardoff" -> moveTaskToBack(true)
-            "home" -> moveTaskToBack(true)
-            "picker" -> show(if (Store.setupDone) "parent" else "setup")
+            "focus", "finished", "home" -> moveTaskToBack(true)
+            "setup" -> if (Store.setupDone) show("home") else moveTaskToBack(true)
+            "askq" -> show("questions")
             else -> show("home")
         }
     }

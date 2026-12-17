@@ -23,7 +23,7 @@ object Plan {
     fun short(s: String): String = if (s == EDB) "Edebiyat" else s
 
     /** O gün okulda işlenen ve programa giren dersler (1 = Pazartesi). */
-    fun school(dow: Int): List<String> = when (dow) {
+    fun school(dow: Int): List<String> = if (Store.school != "10b") emptyList() else when (dow) {
         1 -> listOf(EDB, "Kimya", "Coğrafya")
         2 -> listOf(EDB, "Almanca", "Matematik")
         3 -> listOf(EDB, "İngilizce", "Matematik")
@@ -35,7 +35,7 @@ object Plan {
     private fun b(s: String, k: String, m: Int = 25) = Block(s, k, m)
 
     /** Günün sabit şablonu: önce bugünün tekrarı, sonra yarının hazırlığı. */
-    fun template(dow: Int): List<Block> = when (dow) {
+    fun template(dow: Int): List<Block> = if (Store.school != "10b") emptyList() else when (dow) {
         1 -> listOf(b("Kimya", "tekrar"), b("Coğrafya", "tekrar"), b("Matematik", "hazirlik"))
         2 -> listOf(b("Matematik", "tekrar"), b(EDB, "tekrar"), b("Matematik", "soru"), b("Almanca", "mini", 10))
         3 -> listOf(b(EDB, "tekrar"), b("Matematik", "tekrar"), b("Fizik", "hazirlik"), b("İngilizce", "mini", 10))
@@ -51,8 +51,8 @@ object Plan {
         else -> 2
     }
 
-    fun isIlerletDay(dow: Int): Boolean = dow in 1..4
-    fun needsEntry(dow: Int): Boolean = dow in 1..5
+    fun isIlerletDay(dow: Int): Boolean = Store.ilerlet && dow in 1..4
+    fun needsEntry(dow: Int): Boolean = Store.school == "10b" && dow in 1..5
 
     fun dayName(d: LocalDate): String =
         d.dayOfWeek.getDisplayName(TextStyle.FULL, TR).replaceFirstChar { it.uppercase(TR) }
@@ -137,7 +137,7 @@ object Plan {
                 out.add(carry.removeAt(0))
             }
             Store.saveHard(hard)
-            while (out.count { it.kind != "mini" } < 4) out.add(Block("Matematik", "soru"))
+            if (Store.school == "10b") while (out.count { it.kind != "mini" } < 4) out.add(Block("Matematik", "soru"))
         } else {
             for (t in template(dow)) {
                 if (doneKeys.contains(t.subj + "|" + t.kind)) continue
@@ -215,18 +215,7 @@ object Plan {
         }
     }
 
-    /** Kazanılan telefon süresi: 25 dakikalık blok için ödül oranı, uzun periyotlarda orantılı. */
-    fun rewardMin(kind: String, min: Int = 25): Int = when (kind) {
-        "mini" -> maxOf(1, Store.rewardPerBlock / 2)
-        "ilerlet" -> 20
-        else -> maxOf(1, Store.rewardPerBlock * min / 25)
-    }
-
     val KINDS = listOf("tekrar" to "Konu tekrarı", "soru" to "Soru çözümü", "hazirlik" to "Yarına hazırlık", "serbest" to "Serbest çalışma")
 
-    fun rewardXp(kind: String): Int = when (kind) {
-        "mini" -> 20
-        "ilerlet" -> 80
-        else -> 50
-    }
+
 }
