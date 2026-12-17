@@ -16,7 +16,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -1268,36 +1267,54 @@ class MainActivity : Activity() {
 
     // ---------- Kurulum ----------
 
+    private var sMe: String? = null
+    private var sSchool: String? = null
+    private var sUrl: String? = null
+    private var sCode: String? = null
+
     private fun setupScreen(): View {
         val c = u.col()
+        if (sMe == null) {
+            sMe = Store.me
+            sSchool = Store.school
+            sUrl = Store.url
+            sCode = Store.code
+        }
         c.put(u.title(if (Store.setupDone) "Ayarlar" else "Odak · Birlikte", 28), 0, u)
         c.put(u.text("Abdullah ve Cemre birlikte çalışsın: ortak odak odası, sohbet, soru yarışması.", 14, C.MUTED), 6, u)
 
+        val url = u.input("Sunucu adresi (/exec ile biter)", sUrl ?: "")
+        val code = u.input("Oda kodu", sCode ?: "")
+        fun keep() {
+            sUrl = url.text.toString()
+            sCode = code.text.toString()
+        }
+
         c.put(u.text("Sen kimsin?", 14, C.TEXT, true), 20, u)
-        var me = Store.me
-        c.put(choiceRow(listOf("abdullah" to "Abdullah", "cemre" to "Cemre"), { me }, { me = it }, size = 16), 8, u)
+        c.put(choiceRow(listOf("abdullah" to "Abdullah", "cemre" to "Cemre"), { sMe ?: "abdullah" }, {
+            keep()
+            sMe = it
+            show("setup")
+        }, size = 16), 8, u)
 
-        c.put(u.text("Ders programı", 14, C.TEXT, true), 20, u)
-        var school = Store.school
-        c.put(choiceRow(listOf("10b" to "10-B programı", "none" to "Programsız"), { school }, { school = it }, size = 14), 8, u)
-        c.put(u.text("10-B: Ankara Atatürk Lisesi 10-B ders programına göre otomatik plan. Programsız: sadece ödevler ve eklediğin periyotlar.", 12, C.MUTED), 6, u)
-
-        val ilr = CheckBox(this)
-        ilr.text = "ilerlet.com derslerim var (Pzt–Prş 19:00)"
-        ilr.setTextColor(C.TEXT)
-        ilr.isChecked = if (Store.setupDone) Store.ilerlet else true
-        ilr.buttonTintList = android.content.res.ColorStateList.valueOf(C.LIME)
-        c.put(ilr, 12, u)
+        if (sMe == "abdullah") {
+            val card = u.card()
+            card.put(u.text("Ankara Atatürk Lisesi 10-B ders programı ve ilerlet.com dersleri (Pzt–Prş 19:00) programına otomatik eklenir.", 13, C.SOFT), 0, u)
+            c.put(card, 10, u)
+        } else {
+            c.put(u.text("Ders programı", 14, C.TEXT, true), 20, u)
+            c.put(choiceRow(listOf("10b" to "10-B programı", "none" to "Programsız"), { sSchool ?: "none" }, { sSchool = it }, size = 14), 8, u)
+            c.put(u.text("10-B: Ankara Atatürk Lisesi 10-B ders programına göre otomatik plan. Programsız: sadece ödevler ve eklediğin periyotlar.", 12, C.MUTED), 6, u)
+        }
 
         c.put(u.text("Sunucu", 14, C.TEXT, true), 20, u)
-        val url = u.input("Sunucu adresi (/exec ile biter)", Store.url)
-        val code = u.input("Oda kodu", Store.code)
         c.put(url, 8, u)
         c.put(code, 8, u)
         c.put(u.text("İki telefona da aynı adres ve kod girilir.", 12, C.MUTED), 6, u)
 
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             c.put(u.ghost("Bildirimlere izin ver (mesaj ve davetler için)") {
+                keep()
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
             }, 16, u)
         }
@@ -1306,11 +1323,17 @@ class MainActivity : Activity() {
             if (url.text.isBlank() || code.text.isBlank()) {
                 toast("Sunucu adresi ve oda kodu gerekli")
             } else {
+                val me = sMe ?: "abdullah"
                 val first = !Store.setupDone
                 val changedMe = Store.me != me
                 Store.me = me
-                Store.school = school
-                Store.ilerlet = ilr.isChecked
+                if (me == "abdullah") {
+                    Store.school = "10b"
+                    Store.ilerlet = true
+                } else {
+                    Store.school = sSchool ?: "none"
+                    Store.ilerlet = false
+                }
                 Store.url = url.text.toString().trim()
                 Store.code = code.text.toString().trim()
                 if (changedMe) {
@@ -1318,12 +1341,13 @@ class MainActivity : Activity() {
                     Store.msgs = JSONArray()
                 }
                 Store.setupDone = true
+                sMe = null
                 if (first) Net.message("Odak'a katıldı", "system")
                 Net.sync()
                 show("home")
             }
         }, 22, u)
-        if (Store.setupDone) c.put(u.link("Geri") { show("home") }, 4, u)
+        if (Store.setupDone) c.put(u.link("Geri") { sMe = null; show("home") }, 4, u)
         return page(c)
     }
 
@@ -1331,7 +1355,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when (screen) {
             "focus", "finished", "home" -> moveTaskToBack(true)
-            "setup" -> if (Store.setupDone) show("home") else moveTaskToBack(true)
+            "setup" -> if (Store.setupDone) { sMe = null; show("home") } else moveTaskToBack(true)
             "askq" -> show("questions")
             else -> show("home")
         }
