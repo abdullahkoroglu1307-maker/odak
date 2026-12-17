@@ -46,13 +46,16 @@ class MainActivity : Activity() {
     private var askSubj = 0
     private var askText = ""
     private var askCorrect = "A"
+    private var lastContent: LinearLayout? = null
+    private var shownMsgId = 0L
+    private var partnerLabel: TextView? = null
 
     private val today: LocalDate get() = LocalDate.now()
 
     private val poll = object : Runnable {
         override fun run() {
             Net.sync()
-            h.postDelayed(this, if (screen == "chat" || screen == "together") 4000L else 20000L)
+            h.postDelayed(this, if (screen == "chat" || screen == "together" || screen == "focus") 4000L else 15000L)
         }
     }
 
@@ -96,11 +99,56 @@ class MainActivity : Activity() {
     }
 
     private fun onSynced() {
+        checkNudge()
         when (screen) {
             "chat" -> fillChat()
-            "home", "together", "questions", "program" -> if (!Store.inFocus) show(screen)
-            "focus" -> if (Store.focusKind == "oda") show("focus")
+            "focus" -> {
+                fillChat(limit = 8)
+                partnerLabel?.let { it.text = partnerFocusText() }
+            }
+            "home", "together", "questions", "program" -> if (!Store.inFocus) show(screen, false)
         }
+    }
+
+    /** Karşı taraf beşlik çaktıysa konfeti ve titreşim. */
+    private fun checkNudge() {
+        val m = Store.msgs
+        var newest = Store.lastNudge
+        var hit = false
+        for (i in 0 until m.length()) {
+            val o = m.getJSONObject(i)
+            val id = o.optLong("id")
+            if (o.optString("kind") == "nudge" && id > Store.lastNudge && id != Long.MAX_VALUE) {
+                if (id > newest) newest = id
+                if (o.optString("from") == Store.partner) hit = true
+            }
+        }
+        if (newest > Store.lastNudge) Store.lastNudge = newest
+        if (hit) {
+            confetti()
+            vibrate()
+            toast("${Store.partnerName} sana beşlik çaktı")
+        }
+    }
+
+    private fun confetti() {
+        val cv = ConfettiView(this)
+        root.addView(cv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        cv.burst { root.removeView(cv) }
+    }
+
+    private fun vibrate() {
+        try {
+            val v = getSystemService(VIBRATOR_SERVICE) as android.os.Vibrator
+            v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 60, 80, 90), -1))
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun sendNudge() {
+        Net.message("beşlik çaktı", "nudge")
+        confetti()
+        Net.sync()
     }
 
     private fun route() {
@@ -110,11 +158,14 @@ class MainActivity : Activity() {
         show(screen)
     }
 
-    private fun show(name: String) {
+    private fun show(name: String, anim: Boolean = true) {
         stopTicker()
         screen = name
         chatList = null
         chatScroll = null
+        partnerLabel = null
+        lastContent = null
+        if (anim) shownMsgId = Long.MAX_VALUE
         root.removeAllViews()
         val v: View = when (name) {
             "setup" -> setupScreen()
@@ -130,6 +181,10 @@ class MainActivity : Activity() {
             else -> homeScreen()
         }
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val content = lastContent
+        if (anim && content != null) {
+            for (i in 0 until content.childCount) u.popIn(content.getChildAt(i), minOf(i, 10) * 45L)
+        }
     }
 
     // ---------- Ortak yerleşim ----------
@@ -145,6 +200,7 @@ class MainActivity : Activity() {
         if (bottom != null) outer.addView(bottom)
         if (nav != null) outer.addView(navBar(nav))
         if (content.tag == "chat") chatScroll = sv
+        lastContent = content
         return outer
     }
 
@@ -266,9 +322,19 @@ class MainActivity : Activity() {
         left.put(u.text(Plan.dateTitle(today), 13, C.MUTED), 0, u)
         left.put(u.title("Selam ${Store.myName}", 28), 2, u)
         head.side(left)
-        val st = togetherStreak()
-        if (st > 0) head.addView(u.chip("$st gün birlikte", C.LIME_DARK, C.LIME))
+        val avs = FrameLayout(this)
+        avs.addView(AvatarView(this, Store.myName.take(1), C.of(Store.me), true), FrameLayout.LayoutParams(u.dp(44), u.dp(44)))
+        val pa = AvatarView(this, Store.partnerName.take(1), C.of(Store.partner), isOnline())
+        val plp = FrameLayout.LayoutParams(u.dp(44), u.dp(44))
+        plp.leftMargin = u.dp(30)
+        avs.addView(pa, plp)
+        head.addView(avs, LinearLayout.LayoutParams(u.dp(76), u.dp(44)))
         c.put(head, 0, u)
+        val st = togetherStreak()
+        if (st > 0) {
+            val chip = u.chip("$st gün birlikte çalıştınız", C.darkOf(Store.partner), C.of(Store.partner))
+            c.put(chip, 10, u, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
 
         c.put(partnerStrip(), 16, u)
 
@@ -320,7 +386,7 @@ class MainActivity : Activity() {
     }
 
     private fun partnerStrip(): View {
-        val card = u.card()
+        val card = u.card(C.darkOf(Store.partner))
         val p = partnerToday()
         val seen = Store.srvLong("u_${Store.partner}_seen")
         val online = seen > 0L && System.currentTimeMillis() - seen < 3 * 60_000L
@@ -329,7 +395,7 @@ class MainActivity : Activity() {
         val line1 = if (f != null && f.optBoolean("on") && f.optLong("end") > Store.now()) {
             "$name şu an odakta: ${f.optString("subj")} · ${mmss(f.optLong("end") - Store.now())} kaldı"
         } else if (online) "$name çevrimiçi" else "$name şu an çevrimdışı"
-        card.put(u.text(line1, 14, if (online) C.LIME else C.SOFT, true), 0, u)
+        card.put(u.text(line1, 14, if (online) C.of(Store.partner) else C.SOFT, true), 0, u)
         if (p != null) {
             val bl = p.optJSONArray("blocks")
             val total = bl?.length() ?: 0
@@ -521,36 +587,51 @@ class MainActivity : Activity() {
     private fun chatScreen(): View {
         val c = u.col()
         c.tag = "chat"
-        if (Store.focusRunning()) {
-            c.put(u.title("Sohbet", 28), 0, u)
-            val card = u.card(C.LIME_DARK)
-            card.put(u.text("Odaktasın. Sohbet, odak bitince ya da molada açılır.", 15, C.LIME, true), 0, u)
-            card.put(u.text("Kalan süre: ${mmss(Store.focusEnd - Store.now())}", 14, C.SOFT), 6, u)
-            card.put(u.button("Odak ekranına dön", C.TEXT, C.BG) { show("focus") }, 12, u)
-            c.put(card, 16, u)
-            return page(c, "chat")
-        }
-        c.put(u.title(Store.partnerName, 24), 0, u)
+        val head = u.row()
+        val av = AvatarView(this, Store.partnerName.take(1), C.of(Store.partner), isOnline())
+        head.addView(av, LinearLayout.LayoutParams(u.dp(46), u.dp(46)))
+        val hc = u.col()
+        hc.setPadding(u.dp(12), 0, 0, 0)
+        hc.addView(u.title(Store.partnerName, 22))
+        hc.addView(u.text(if (isOnline()) "çevrimiçi" else "çevrimdışı", 12, if (isOnline()) C.of(Store.partner) else C.MUTED))
+        head.side(hc)
+        c.addView(head)
         val list = u.col()
-        c.put(list, 10, u)
+        c.put(list, 12, u)
+        val v = page(c, "chat", chatInputBar(true))
+        chatList = list
+        fillChat()
+        return v
+    }
 
+    /** Mesaj yazma çubuğu; odak ekranında da kullanılır. */
+    private fun chatInputBar(withQuick: Boolean): View {
         val bottom = u.col()
         bottom.setPadding(u.dp(12), u.dp(8), u.dp(12), u.dp(8))
         bottom.setBackgroundColor(C.BG)
-        val quick = u.row()
-        listOf("Odak odasına gel", "Mola bitti, devam", "Bu soruyu anlamadım").forEachIndexed { i, q ->
-            val t = u.chip(q, C.CARD, C.SOFT)
-            t.textSize = 12f
-            t.gravity = Gravity.CENTER
-            t.setOnClickListener { send(q) }
-            quick.side(t, 1f, if (i == 0) 0 else 6, u)
+        if (withQuick) {
+            val quick = u.row()
+            val five = u.chip("Beşlik çak", C.darkOf(Store.me), C.of(Store.me))
+            five.textSize = 12f
+            five.gravity = Gravity.CENTER
+            five.setOnClickListener { sendNudge() }
+            u.bouncy(five)
+            quick.side(five, 1f)
+            listOf("Odağa gel", "Mola bitti").forEach { q ->
+                val t = u.chip(q, C.CARD, C.SOFT)
+                t.textSize = 12f
+                t.gravity = Gravity.CENTER
+                t.setOnClickListener { send(q) }
+                u.bouncy(t)
+                quick.side(t, 1f, 6, u)
+            }
+            bottom.addView(quick)
         }
-        bottom.addView(quick)
         val r = u.row()
         val input = u.input("Mesaj yaz")
         input.maxLines = 4
         r.side(input)
-        val sendBtn = u.button("Gönder", C.LIME, C.BG, 46) {
+        val sendBtn = u.button("Gönder", C.of(Store.me), C.BG, 46) {
             val tx = input.text.toString().trim()
             if (tx.isNotEmpty()) {
                 input.setText("")
@@ -560,51 +641,71 @@ class MainActivity : Activity() {
         val lp = LinearLayout.LayoutParams(u.dp(96), ViewGroup.LayoutParams.WRAP_CONTENT)
         lp.leftMargin = u.dp(8)
         r.addView(sendBtn, lp)
-        bottom.put(r, 8, u)
+        bottom.put(r, if (withQuick) 8 else 0, u)
+        return bottom
+    }
 
-        val v = page(c, "chat", bottom)
-        chatList = list
-        fillChat()
-        return v
+    private fun isOnline(): Boolean {
+        val seen = Store.srvLong("u_${Store.partner}_seen")
+        return seen > 0L && System.currentTimeMillis() - seen < 3 * 60_000L
     }
 
     private fun send(text: String) {
         Net.message(text)
         val m = Store.msgs
         m.put(JSONObject().put("id", Long.MAX_VALUE).put("ts", System.currentTimeMillis()).put("from", Store.me).put("kind", "pending").put("text", text))
-        fillChat(m)
+        fillChat(m, if (screen == "focus") 8 else 120)
         Net.sync()
     }
 
-    private fun fillChat(arr: JSONArray = Store.msgs) {
+    private fun fillChat(arr: JSONArray = Store.msgs, limit: Int = if (screen == "focus") 8 else 120) {
         val list = chatList ?: return
         list.removeAllViews()
         val fmt = DateTimeFormatter.ofPattern("HH:mm")
-        val start = maxOf(0, arr.length() - 120)
+        val start = maxOf(0, arr.length() - limit)
         if (arr.length() == 0) list.put(u.text("Henüz mesaj yok. İlk mesajı sen yaz.", 14, C.MUTED), 8, u)
+        var maxId = 0L
         for (i in start until arr.length()) {
             val o = arr.getJSONObject(i)
+            val id = o.optLong("id")
             val from = o.optString("from")
             val kind = o.optString("kind")
             val time = Instant.ofEpochMilli(o.optLong("ts")).atZone(ZoneId.systemDefault()).format(fmt)
-            if (kind == "system") {
-                val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, C.MUTED)
+            val fresh = id > shownMsgId && shownMsgId != Long.MAX_VALUE
+            if (id != Long.MAX_VALUE && id > maxId) maxId = id
+            if (kind == "system" || kind == "nudge") {
+                val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, if (kind == "nudge") C.of(from) else C.MUTED, kind == "nudge")
                 t.gravity = Gravity.CENTER
-                list.put(t, 8, u)
+                if (kind == "nudge") {
+                    t.background = u.shape(C.darkOf(from), 99)
+                    t.setPadding(u.dp(14), u.dp(6), u.dp(14), u.dp(6))
+                    val wrap = LinearLayout(this)
+                    wrap.gravity = Gravity.CENTER
+                    wrap.addView(t)
+                    list.put(wrap, 8, u)
+                    if (fresh) u.bounceIn(t)
+                } else {
+                    list.put(t, 8, u)
+                }
                 continue
             }
             val mine = from == Store.me
             val bubble = u.col(0)
-            bubble.setPadding(u.dp(12), u.dp(8), u.dp(12), u.dp(8))
-            bubble.background = u.shape(if (mine) C.LIME_DARK else C.CARD, 14)
-            bubble.addView(u.text(o.optString("text"), 15, if (mine) C.LIME else C.TEXT))
-            bubble.put(u.text(if (kind == "pending") "gönderiliyor" else time, 11, C.MUTED), 2, u)
+            bubble.setPadding(u.dp(14), u.dp(9), u.dp(14), u.dp(8))
+            bubble.background = u.shape(C.darkOf(from), 18)
+            bubble.addView(u.text(o.optString("text"), 15, C.TEXT))
+            bubble.put(u.text(if (kind == "pending") "gönderiliyor" else time, 11, C.of(from)), 3, u)
             val row = LinearLayout(this)
             row.gravity = if (mine) Gravity.END else Gravity.START
             row.addView(bubble, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             list.put(row, 6, u)
+            if (fresh || kind == "pending") {
+                bubble.pivotX = if (mine) 400f else 0f
+                u.bounceIn(bubble)
+            }
         }
-        Store.readMsgId = Store.lastMsgId
+        if (maxId > 0L) shownMsgId = maxId else if (shownMsgId == Long.MAX_VALUE) shownMsgId = 0L
+        if (screen == "chat") Store.readMsgId = Store.lastMsgId
         val sv = chatScroll
         sv?.post { sv.fullScroll(View.FOCUS_DOWN) }
     }
@@ -1061,6 +1162,13 @@ class MainActivity : Activity() {
         if (Store.focusKind == "ilerlet") null
         else Store.day(Store.parse(Store.focusDate)).blocks.getOrNull(Store.focusIdx)
 
+    private fun partnerFocusText(): String {
+        val p = partnerToday()
+        val f = p?.optJSONObject("focus")
+        return if (f != null && f.optBoolean("on") && f.optLong("end") > Store.now()) "${Store.partnerName}: ${f.optString("subj")} çalışıyor"
+        else if (isOnline()) "${Store.partnerName} çevrimiçi" else "${Store.partnerName} şu an çevrimdışı"
+    }
+
     private fun focusScreen(): View {
         val c = u.col()
         c.gravity = Gravity.CENTER_HORIZONTAL
@@ -1073,44 +1181,50 @@ class MainActivity : Activity() {
         }
         val sub = if (b != null) Plan.title(b, day).substringAfter(" · ", "") else ""
         val total = (Store.focusEnd - Store.focusStart).coerceAtLeast(60_000L)
+        val together = Store.focusKind == "oda"
 
-        val pill = u.chip(if (Store.focusKind == "oda") "${Store.partnerName} ile birlikte" else "Odak", C.CARD, C.LIME)
-        c.put(pill, 0, u, ViewGroup.LayoutParams.WRAP_CONTENT)
-        val t = u.title(subject, 26)
+        // İki avatar ve durum
+        val pair = u.row()
+        pair.gravity = Gravity.CENTER
+        pair.addView(AvatarView(this, Store.myName.take(1), C.of(Store.me), true), LinearLayout.LayoutParams(u.dp(40), u.dp(40)))
+        val mid = u.text(if (together) "birlikte" else "odak", 12, C.MUTED, true)
+        mid.setPadding(u.dp(10), 0, u.dp(10), 0)
+        pair.addView(mid)
+        pair.addView(AvatarView(this, Store.partnerName.take(1), C.of(Store.partner), isOnline()), LinearLayout.LayoutParams(u.dp(40), u.dp(40)))
+        c.put(pair, 0, u, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+        val t = u.title(subject, 24)
         t.gravity = Gravity.CENTER
-        c.put(t, 18, u)
+        c.put(t, 12, u)
         if (sub.isNotBlank()) {
-            val s2 = u.text(sub, 15, C.MUTED)
+            val s2 = u.text(sub, 14, C.MUTED)
             s2.gravity = Gravity.CENTER
-            c.put(s2, 4, u)
+            c.put(s2, 2, u)
         }
 
         val ringBox = FrameLayout(this)
         val ring = RingView(this)
+        ring.orbit = together
+        ring.colorA = C.of(Store.me)
+        ring.colorB = C.of(Store.partner)
         ringBox.addView(ring, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val time = u.title("00:00", 56)
+        val time = u.title("00:00", 46)
         time.gravity = Gravity.CENTER
         ringBox.addView(time, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val rlp = LinearLayout.LayoutParams(u.dp(250), u.dp(250))
-        rlp.topMargin = u.dp(20)
+        val rlp = LinearLayout.LayoutParams(u.dp(210), u.dp(210))
+        rlp.topMargin = u.dp(14)
         c.addView(ringBox, rlp)
+        u.breathe(time, 1.03f, 2000)
 
-        if (Store.focusKind == "oda") {
-            val p = partnerToday()
-            val f = p?.optJSONObject("focus")
-            val on = f != null && f.optBoolean("on")
-            val txt = if (on) "${Store.partnerName} de odakta: ${f?.optString("subj")}" else "${Store.partnerName} henüz katılmadı"
-            val pc = u.card()
-            pc.put(u.text(txt, 14, if (on) C.LIME else C.SOFT, true), 0, u)
-            c.put(pc, 20, u)
-        }
-        val tip = u.card(C.BG, C.TRACK)
-        tip.put(u.text("Telefonu ters çevir. Bitince sohbet ve mola açılır.", 13, C.SOFT), 0, u)
-        c.put(tip, 12, u)
+        val pl = u.text(partnerFocusText(), 13, C.of(Store.partner), true)
+        pl.gravity = Gravity.CENTER
+        partnerLabel = pl
+        c.put(pl, 10, u)
 
-        if (Store.focusKind != "oda") {
+        val ctrl = u.row()
+        if (!together) {
             val paused = Store.pausedRemain > 0L
-            c.put(u.ghost(if (paused) "Devam et" else "Yemek molası") {
+            ctrl.side(u.ghost(if (paused) "Devam et" else "Yemek molası") {
                 if (Store.pausedRemain > 0L) {
                     Store.focusEnd = Store.now() + Store.pausedRemain
                     Store.pausedRemain = 0L
@@ -1118,10 +1232,10 @@ class MainActivity : Activity() {
                     Store.pausedRemain = (Store.focusEnd - Store.now()).coerceAtLeast(1000L)
                     Store.focusEnd = 0L
                 }
-                show("focus")
-            }, 18, u)
+                show("focus", false)
+            })
         }
-        c.put(u.link("Odağı bitir") {
+        ctrl.side(u.ghost("Odağı bitir") {
             AlertDialog.Builder(this).setTitle("Odak bitirilsin mi?")
                 .setMessage("Bu blok tamamlanmış sayılmaz.")
                 .setPositiveButton("Bitir") { _, _ ->
@@ -1132,7 +1246,26 @@ class MainActivity : Activity() {
                     show("home")
                 }
                 .setNegativeButton("Devam", null).show()
-        }, 8, u)
+        }, 1f, if (together) 0 else 8, u)
+        c.put(ctrl, 12, u)
+
+        // Çalışırken sohbet
+        val chatCard = u.card()
+        val chr = u.row()
+        chr.side(u.text("Sohbet", 13, C.MUTED, true))
+        val five = u.text("Beşlik çak", 12, C.of(Store.me), true)
+        five.setPadding(u.dp(10), u.dp(6), 0, u.dp(6))
+        five.setOnClickListener { sendNudge() }
+        u.bouncy(five)
+        chr.addView(five)
+        chatCard.addView(chr)
+        val list = u.col()
+        chatCard.put(list, 6, u)
+        c.put(chatCard, 14, u)
+
+        val v = page(c, null, chatInputBar(false))
+        chatList = list
+        fillChat(limit = 8)
 
         val tick = object : Runnable {
             override fun run() {
@@ -1148,7 +1281,7 @@ class MainActivity : Activity() {
         }
         ticker = tick
         tick.run()
-        return page(c)
+        return v
     }
 
     private fun stopTicker() {
@@ -1161,9 +1294,11 @@ class MainActivity : Activity() {
         c.gravity = Gravity.CENTER_HORIZONTAL
         val b = focusBlock()
         c.put(u.space(60), 0, u)
-        val t = u.title("Bitti", 32)
+        val t = u.title("Bitti", 40)
         t.gravity = Gravity.CENTER
+        t.setTextColor(C.of(Store.me))
         c.put(t, 0, u)
+        h.postDelayed({ if (screen == "finished") confetti() }, 250)
         val mins = ((Store.focusEnd - Store.focusStart) / 60_000L).coerceAtLeast(1L)
         val extra = if (Store.focusKind == "oda") " Şimdi 5 dakika mola, sohbet açık." else ""
         val s = u.text("$mins dakika odaklandın.$extra", 16, C.SOFT)

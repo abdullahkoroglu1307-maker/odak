@@ -111,6 +111,9 @@ object Store {
     var notifiedRoom: Long
         get() = p.getLong("notifiedRoom", 0L)
         set(v) = p.edit().putLong("notifiedRoom", v).apply()
+    var lastNudge: Long
+        get() = p.getLong("lastNudge", 0L)
+        set(v) = p.edit().putLong("lastNudge", v).apply()
     var readMsgId: Long
         get() = p.getLong("readMsg", 0L)
         set(v) = p.edit().putLong("readMsg", v).apply()
