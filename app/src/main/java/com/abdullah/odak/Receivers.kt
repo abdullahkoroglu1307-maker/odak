@@ -74,11 +74,12 @@ class ReminderReceiver : BroadcastReceiver() {
         const val ACTION_ESCAPE = "com.abdullah.odak.ESCAPE"
         const val ACTION_SHARED = "com.abdullah.odak.SHARED"
 
+        /** Hatırlatmaları kurar. Biri başarısız olursa uygulama kapanmasın. */
         fun schedule(ctx: Context) {
-            set(ctx, ACTION_PLAN, 10, LocalTime.of(16, 55))
-            set(ctx, ACTION_ILERLET, 11, LocalTime.of(18, 55))
-            CheckJob.schedule(ctx)
-            setPoll(ctx)
+            try { set(ctx, ACTION_PLAN, 10, LocalTime.of(16, 55)) } catch (e: Exception) {}
+            try { set(ctx, ACTION_ILERLET, 11, LocalTime.of(18, 55)) } catch (e: Exception) {}
+            try { CheckJob.schedule(ctx) } catch (e: Exception) {}
+            try { setPoll(ctx) } catch (e: Exception) {}
         }
 
         /** Birkaç dakikada bir arka planda yeni mesaj ve "çalışmaya başladı" bildirimlerine bakar. */
