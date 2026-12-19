@@ -70,8 +70,10 @@ class MainActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installCrashReporter()
         super.onCreate(savedInstanceState)
         Store.init(this)
+        if (showLastCrash()) return
         u = Ui(this)
         window.statusBarColor = C.BG
         window.navigationBarColor = C.BG
@@ -81,6 +83,63 @@ class MainActivity : Activity() {
         ReminderReceiver.schedule(this)
         openTab(intent)
     }
+
+    /** Çökme olursa ayrıntıyı dosyaya yazar; bir sonraki açılışta gösterilir. */
+    private fun installCrashReporter() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        val file = java.io.File(filesDir, "son_hata.txt")
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                file.writeText("Sürüm ${packageManager.getPackageInfo(packageName, 0).versionName}\n" + sw.toString().take(6000))
+            } catch (x: Exception) {
+            }
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    private fun showLastCrash(): Boolean {
+        val file = java.io.File(filesDir, "son_hata.txt")
+        if (!file.exists()) return false
+        val text = try { file.readText() } catch (e: Exception) { "" }
+        file.delete()
+        val sv = ScrollView(this)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(40, 60, 40, 40)
+        val title = TextView(this)
+        title.text = "Odak son açılışta kapandı. Bu ekranın görüntüsünü gönder, düzelteyim."
+        title.textSize = 18f
+        title.setTextColor(android.graphics.Color.WHITE)
+        col.addView(title)
+        val body = TextView(this)
+        body.text = text
+        body.textSize = 11f
+        body.setTextIsSelectable(true)
+        body.setTextColor(android.graphics.Color.LTGRAY)
+        body.setPadding(0, 30, 0, 30)
+        col.addView(body)
+        val copy = android.widget.Button(this)
+        copy.text = "Hatayı kopyala"
+        copy.setOnClickListener {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Odak hata", text))
+            Toast.makeText(this, "Kopyalandı", Toast.LENGTH_SHORT).show()
+        }
+        col.addView(copy)
+        val go = android.widget.Button(this)
+        go.text = "Uygulamayı yine de aç"
+        go.setOnClickListener { recreate() }
+        col.addView(go)
+        sv.addView(col)
+        sv.setBackgroundColor(android.graphics.Color.parseColor("#15131E"))
+        setContentView(sv)
+        crashShown = true
+        return true
+    }
+
+    private var crashShown = false
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
@@ -95,6 +154,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (crashShown) return
         Net.onUpdate = { onSynced() }
         route()
         h.removeCallbacks(poll)
@@ -103,6 +163,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (crashShown) return
         val left = Store.leftAt
         if (left > 0L) {
             Store.leftAt = 0L
