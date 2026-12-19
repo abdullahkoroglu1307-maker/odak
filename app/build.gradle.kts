@@ -11,8 +11,8 @@ android {
         applicationId = "com.abdullah.odak"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "4.0"
+        versionCode = 14
+        versionName = "4.1"
     }
 
     signingConfigs {

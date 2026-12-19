@@ -23,6 +23,20 @@ import java.time.ZoneId
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         Store.init(context)
+        if (intent.action == ACTION_POLL || intent.action == ACTION_ESCAPE) {
+            val pending = goAsync()
+            val action = intent.action
+            Thread {
+                try {
+                    if (action == ACTION_ESCAPE) checkEscape(context)
+                    if (Net.syncNow()) CheckJob.check(context)
+                } catch (e: Exception) {
+                }
+                if (action == ACTION_POLL) setPoll(context)
+                pending.finish()
+            }.start()
+            return
+        }
         when (intent.action) {
             ACTION_PLAN -> {
                 val dow = LocalDate.now().dayOfWeek.value
@@ -45,11 +59,42 @@ class ReminderReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_PLAN = "com.abdullah.odak.PLAN"
         const val ACTION_ILERLET = "com.abdullah.odak.ILERLET"
+        const val ACTION_POLL = "com.abdullah.odak.POLL"
+        const val ACTION_ESCAPE = "com.abdullah.odak.ESCAPE"
 
         fun schedule(ctx: Context) {
             set(ctx, ACTION_PLAN, 10, LocalTime.of(16, 55))
             set(ctx, ACTION_ILERLET, 11, LocalTime.of(18, 55))
             CheckJob.schedule(ctx)
+            setPoll(ctx)
+        }
+
+        /** Birkaç dakikada bir arka planda yeni mesaj ve "çalışmaya başladı" bildirimlerine bakar. */
+        fun setPoll(ctx: Context) {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val i = Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_POLL)
+            val pi = PendingIntent.getBroadcast(ctx, 12, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 4 * 60_000L, pi)
+        }
+
+        /** Odak sırasında uygulamadan çıkılınca 1 dakika sonra kontrol. */
+        fun setEscapeCheck(ctx: Context) {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val i = Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_ESCAPE)
+            val pi = PendingIntent.getBroadcast(ctx, 13, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 65_000L, pi)
+        }
+
+        /** Hâlâ odak dışında ve ekran açıksa karşı tarafa bildir. Telefon görüşmesi sayılmaz. */
+        fun checkEscape(ctx: Context) {
+            val left = Store.leftAt
+            if (left == 0L || !Store.focusRunning() || Store.parentFree) return
+            if (System.currentTimeMillis() - left < 55_000L) return
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isInteractive) return
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            if (am.mode == android.media.AudioManager.MODE_IN_CALL || am.mode == android.media.AudioManager.MODE_IN_COMMUNICATION) return
+            Net.escape("odak sırasında uygulamadan çıktı, 1 dakikadır başka bir şeyle uğraşıyor")
         }
 
         private fun set(ctx: Context, action: String, code: Int, at: LocalTime) {
@@ -118,25 +163,29 @@ class CheckJob : JobService() {
             val msgs = Store.msgs
             var count = 0
             var last = ""
+            var start = ""
+            var esc = ""
+            var five = false
             var maxId = Store.notifiedMsgId
             for (i in 0 until msgs.length()) {
                 val m = msgs.getJSONObject(i)
                 val id = m.optLong("id")
-                if (id <= Store.notifiedMsgId) continue
+                if (id <= Store.notifiedMsgId || id == Long.MAX_VALUE) continue
                 if (id > maxId) maxId = id
                 if (m.optString("from") == Store.me) continue
-                count++
-                last = if (m.optString("kind") == "system") Store.partnerName + " " + m.optString("text") else m.optString("text")
+                when (m.optString("kind")) {
+                    "text" -> { count++; last = m.optString("text") }
+                    "start" -> start = m.optString("text")
+                    "escape" -> esc = m.optString("text")
+                    "nudge" -> five = true
+                }
             }
             Store.notifiedMsgId = maxId
-            if (count > 0) {
-                ReminderReceiver.notify(ctx, 20, if (count == 1) Store.partnerName else "${Store.partnerName}: $count yeni mesaj", last, "chat")
-            }
-            val room = roomInfo()
-            if (room != null && room.by != Store.me && room.end > Store.now() && room.start > Store.notifiedRoom) {
-                Store.notifiedRoom = room.start
-                ReminderReceiver.notify(ctx, 21, "Odak odası açıldı", "${Store.partnerName} ortak odak başlattı. Sen de katıl.", "together")
-            }
+            val p = Store.partnerName
+            if (count > 0) ReminderReceiver.notify(ctx, 20, if (count == 1) p else "$p: $count yeni mesaj", last, "chat")
+            if (start.isNotBlank()) ReminderReceiver.notify(ctx, 21, "$p çalışmaya başladı", "$p $start. Sen de çalış!", "together")
+            if (esc.isNotBlank()) ReminderReceiver.notify(ctx, 22, "$p odaktan kaçtı", "$p $esc. Bir mesajla geri çağır.", "chat")
+            if (five) ReminderReceiver.notify(ctx, 23, "$p sana beşlik çaktı", "Hadi, birlikte devam!", "chat")
         }
 
         class Room(val start: Long, val end: Long, val by: String, val min: Int)

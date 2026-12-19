@@ -17,6 +17,7 @@ object Net {
     private val exec = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
+    private val syncLock = Any()
 
     @Volatile
     private var running = false
@@ -62,7 +63,17 @@ object Net {
     }
 
     /** Bu iş parçacığında eşitler (bildirim görevi kullanır). */
-    fun syncNow(): Boolean {
+    fun syncNow(): Boolean = synchronized(syncLock) { syncInner() }
+
+    /** Karşı tarafa "odaktan kaçtı" bildirimi (en fazla 5 dakikada bir). */
+    fun escape(text: String) {
+        val now = System.currentTimeMillis()
+        if (now - Store.lastEscapeMsg < 5 * 60_000L) return
+        Store.lastEscapeMsg = now
+        message(text, "escape")
+    }
+
+    private fun syncInner(): Boolean {
         if (!ready()) return false
         val sent: JSONArray
         synchronized(lock) { sent = Store.queue() }

@@ -111,6 +111,14 @@ object Store {
     var notifiedRoom: Long
         get() = p.getLong("notifiedRoom", 0L)
         set(v) = p.edit().putLong("notifiedRoom", v).apply()
+    /** Odak sırasında uygulamadan çıkış zamanı (kaçış kontrolü için). */
+    var leftAt: Long
+        get() = p.getLong("leftAt", 0L)
+        set(v) = p.edit().putLong("leftAt", v).apply()
+    var lastEscapeMsg: Long
+        get() = p.getLong("lastEscMsg", 0L)
+        set(v) = p.edit().putLong("lastEscMsg", v).apply()
+
     var lastNudge: Long
         get() = p.getLong("lastNudge", 0L)
         set(v) = p.edit().putLong("lastNudge", v).apply()

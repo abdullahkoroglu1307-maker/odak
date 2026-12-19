@@ -36,7 +36,13 @@ class GuardService : AccessibilityService() {
 
     private val syncTick = object : Runnable {
         override fun run() {
-            Net.sync()
+            val ctx = this@GuardService
+            Thread {
+                try {
+                    if (Net.syncNow()) CheckJob.check(ctx)
+                } catch (e: Exception) {
+                }
+            }.start()
             h.postDelayed(this, 60_000L)
         }
     }
@@ -106,6 +112,8 @@ class GuardService : AccessibilityService() {
                 Store.balanceSec = Store.balanceSec - 300L
                 Store.addEscape(LocalDate.now())
                 Store.log("Odak sırasında " + appName(pkg) + " açılmaya çalışıldı")
+                Net.escape("odak sırasında " + appName(pkg) + " açmaya çalıştı")
+                Net.sync()
             }
             block("odak")
             return

@@ -101,6 +101,31 @@ class MainActivity : Activity() {
         h.post(poll)
     }
 
+    override fun onStart() {
+        super.onStart()
+        val left = Store.leftAt
+        if (left > 0L) {
+            Store.leftAt = 0L
+            val away = System.currentTimeMillis() - left
+            if (Store.focusRunning() && away > 60_000L && Store.lastEscapeMsg < left) {
+                Net.escape("odak sırasında ${away / 60_000L} dakika uygulamadan çıktı")
+                Net.sync()
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (Store.focusRunning() && !isChangingConfigurations && !Store.parentFree) {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            // Ekran kapatıldıysa (telefon ters çevrildi) kaçış sayılmaz
+            if (pm.isInteractive) {
+                Store.leftAt = System.currentTimeMillis()
+                ReminderReceiver.setEscapeCheck(this)
+            }
+        }
+    }
+
     override fun onPause() {
         stopTicker()
         h.removeCallbacks(poll)
@@ -134,11 +159,44 @@ class MainActivity : Activity() {
             }
         }
         if (newest > Store.lastNudge) Store.lastNudge = newest
+        // Uygulama açıkken "çalışmaya başladı" ve "kaçtı" haberleri
+        var maxId = Store.notifiedMsgId
+        for (i in 0 until m.length()) {
+            val o = m.getJSONObject(i)
+            val id = o.optLong("id")
+            if (id <= Store.notifiedMsgId || id == Long.MAX_VALUE) continue
+            if (id > maxId) maxId = id
+            if (o.optString("from") != Store.partner) continue
+            when (o.optString("kind")) {
+                "start" -> liveBanner("${Store.partnerName} ${o.optString("text")}. Sen de çalış!", C.of(Store.partner))
+                "escape" -> liveBanner("${Store.partnerName} ${o.optString("text")}.", C.ORANGE)
+            }
+        }
+        Store.notifiedMsgId = maxId
         if (hit) {
             confetti()
             vibrate()
             toast("${Store.partnerName} sana beşlik çaktı")
         }
+    }
+
+    /** Ekranın üstünde kayarak gelen kısa haber şeridi. */
+    private fun liveBanner(text: String, color: Int) {
+        val t = u.text(text, 14, C.BG, true)
+        t.background = u.shape(color, 14)
+        t.setPadding(u.dp(16), u.dp(12), u.dp(16), u.dp(12))
+        t.gravity = Gravity.CENTER
+        val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.leftMargin = u.dp(16)
+        lp.rightMargin = u.dp(16)
+        lp.topMargin = u.dp(16)
+        root.addView(t, lp)
+        t.translationY = -u.dp(120).toFloat()
+        t.animate().translationY(0f).setDuration(380).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).start()
+        h.postDelayed({
+            t.animate().translationY(-u.dp(140).toFloat()).alpha(0f).setDuration(300).withEndAction { root.removeView(t) }.start()
+        }, 4200)
+        vibrate()
     }
 
     private fun confetti() {
@@ -629,11 +687,12 @@ class MainActivity : Activity() {
         val now = Store.now()
         val end = now + min * 60_000L
         Net.set("room", JSONObject().put("start", now).put("end", end).put("by", Store.me).put("min", min).toString())
-        Net.message("ortak odak başlattı ($min dk). Gel!", "system")
-        joinRoom(end)
+        Net.message("ortak odak başlattı ($min dk), seni bekliyor", "start")
+        joinRoom(end, false)
     }
 
-    private fun joinRoom(end: Long) {
+    private fun joinRoom(end: Long, announce: Boolean = true) {
+        if (announce) Net.message("ortak odağa katıldı", "start")
         val day = Store.day(today)
         val idx = day.blocks.indexOfFirst { !it.done }
         Store.focusIdx = idx
@@ -738,8 +797,13 @@ class MainActivity : Activity() {
             val time = Instant.ofEpochMilli(o.optLong("ts")).atZone(ZoneId.systemDefault()).format(fmt)
             val fresh = id > shownMsgId && shownMsgId != Long.MAX_VALUE
             if (id != Long.MAX_VALUE && id > maxId) maxId = id
-            if (kind == "system" || kind == "nudge") {
-                val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, if (kind == "nudge") C.of(from) else C.MUTED, kind == "nudge")
+            if (kind == "system" || kind == "nudge" || kind == "start" || kind == "escape") {
+                val col = when (kind) {
+                    "nudge", "start" -> C.of(from)
+                    "escape" -> C.ORANGE
+                    else -> C.MUTED
+                }
+                val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, col, kind != "system")
                 t.gravity = Gravity.CENTER
                 if (kind == "nudge") {
                     t.background = u.shape(C.darkOf(from), 99)
@@ -1207,6 +1271,7 @@ class MainActivity : Activity() {
         Store.focusStart = Store.now()
         Store.focusEnd = Store.now() + b.min * 60_000L
         Store.inFocus = true
+        Net.message("çalışmaya başladı: ${Plan.short(b.subj)} (${b.min} dk)", "start")
         Net.sync()
         show("focus")
     }
@@ -1220,6 +1285,8 @@ class MainActivity : Activity() {
         Store.focusStart = Store.now()
         Store.focusEnd = Store.now() + mins * 60_000L
         Store.inFocus = true
+        Net.message("ilerlet.com dersine başladı", "start")
+        Net.sync()
         show("focus")
     }
 
@@ -1281,6 +1348,10 @@ class MainActivity : Activity() {
         c.addView(ringBox, rlp)
         u.breathe(time, 1.03f, 2000)
 
+        val notice = u.text("Odaktan çıkarsan ya da yarıda bırakırsan ${Store.partnerName}'e bildirilir. Ekranı kapatmak sorun değil.", 12, C.MUTED)
+        notice.gravity = Gravity.CENTER
+        c.put(notice, 8, u)
+
         val pl = u.text(partnerFocusText(), 13, C.of(Store.partner), true)
         pl.gravity = Gravity.CENTER
         partnerLabel = pl
@@ -1307,14 +1378,17 @@ class MainActivity : Activity() {
                     Store.focusEnd = 0L
                     Store.pausedRemain = 0L
                     Store.log("Odak veli şifresiyle erken bitirildi")
+                    Net.message("odağı veli izniyle erken bitirdi", "escape")
                     Net.sync()
                     show("home")
                 }
                 return@ghost
             }
             AlertDialog.Builder(this).setTitle("Odak bitirilsin mi?")
-                .setMessage("Bu blok tamamlanmış sayılmaz.")
+                .setMessage("Bu blok tamamlanmış sayılmaz ve ${Store.partnerName}'e bildirilir.")
                 .setPositiveButton("Bitir") { _, _ ->
+                    val leftMin = ((Store.focusEnd - Store.now()) / 60_000L).coerceAtLeast(0L)
+                    Net.message("odağı yarıda bıraktı ($leftMin dk kala)", "escape")
                     Store.inFocus = false
                     Store.focusEnd = 0L
                     Store.pausedRemain = 0L
