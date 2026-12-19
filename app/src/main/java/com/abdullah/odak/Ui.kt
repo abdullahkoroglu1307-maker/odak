@@ -409,3 +409,67 @@ class ConfettiView(ctx: Context) : View(ctx) {
         }
     }
 }
+
+
+/** Göz kırpan, anteni sallanan küçük robot yüzü. */
+class RobotFace(ctx: Context) : View(ctx) {
+    private val head = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val eye = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var blink = 1f
+    private var bob = 0f
+    var talking = false
+    private val anims = mutableListOf<android.animation.Animator>()
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val b = android.animation.ValueAnimator.ofFloat(1f, 1f, 1f, 1f, 1f, 1f, 0.1f, 1f)
+        b.duration = 3200
+        b.repeatCount = android.animation.ValueAnimator.INFINITE
+        b.addUpdateListener { blink = it.animatedValue as Float; invalidate() }
+        b.start()
+        val o = android.animation.ValueAnimator.ofFloat(-1f, 1f)
+        o.duration = 900
+        o.repeatCount = android.animation.ValueAnimator.INFINITE
+        o.repeatMode = android.animation.ValueAnimator.REVERSE
+        o.addUpdateListener { bob = it.animatedValue as Float; invalidate() }
+        o.start()
+        anims.add(b)
+        anims.add(o)
+    }
+
+    override fun onDetachedFromWindow() {
+        anims.forEach { it.cancel() }
+        anims.clear()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val d = resources.displayMetrics.density
+        line.color = C.LILAC
+        line.strokeWidth = 3f * d
+        line.strokeCap = Paint.Cap.ROUND
+        val ax = w / 2f + bob * 3f * d
+        canvas.drawLine(w / 2f, h * 0.28f, ax, h * 0.1f, line)
+        head.color = C.LILAC
+        canvas.drawCircle(ax, h * 0.1f, 4.5f * d, head)
+        val box = RectF(w * 0.12f, h * 0.26f, w * 0.88f, h * 0.92f)
+        canvas.drawRoundRect(box, 14f * d, 14f * d, head)
+        eye.color = C.BG
+        val ey = h * 0.55f
+        val er = w * 0.085f
+        for (ex in floatArrayOf(w * 0.36f, w * 0.64f)) {
+            canvas.save()
+            canvas.scale(1f, blink.coerceIn(0.1f, 1f), ex, ey)
+            canvas.drawCircle(ex, ey, er, eye)
+            canvas.restore()
+        }
+        line.color = C.BG
+        line.strokeWidth = 2.5f * d
+        val mw = if (talking) w * 0.16f + bob * w * 0.04f else w * 0.14f
+        canvas.drawLine(w / 2f - mw, h * 0.77f, w / 2f + mw, h * 0.77f, line)
+    }
+}

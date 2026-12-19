@@ -140,6 +140,20 @@ object Net {
         }
     }
 
+    /** Program robotuna soru sorar. Cevap: {ok, mesaj, plan} ya da {ok:false, error}. */
+    fun robot(history: JSONArray, cb: (JSONObject) -> Unit) {
+        exec.execute {
+            val r = try {
+                val body = JSONObject().put("key", Store.code).put("me", Store.me).put("act", "robot")
+                    .put("history", history).put("ctx", Robot.context())
+                JSONObject(post(Store.url, body.toString()))
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", "net")
+            }
+            main.post { cb(r) }
+        }
+    }
+
     private fun post(url: String, body: String): String {
         var c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"

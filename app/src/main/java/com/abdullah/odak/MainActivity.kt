@@ -3,6 +3,8 @@ package com.abdullah.odak
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -11,11 +13,15 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.net.Uri
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -49,6 +55,10 @@ class MainActivity : Activity() {
     private var lastContent: LinearLayout? = null
     private var shownMsgId = 0L
     private var partnerLabel: TextView? = null
+    private var pickerMode = "fun"
+    private var parentOk = false
+
+    private fun askPin(onOk: () -> Unit) = Auth.parent(this, u, onOk)
 
     private val today: LocalDate get() = LocalDate.now()
 
@@ -153,6 +163,9 @@ class MainActivity : Activity() {
 
     private fun route() {
         if (!Store.setupDone) { show("setup"); return }
+        if (Store.lockEnabled() && !GuardService.isOn(this)) { show("guardoff"); return }
+        if (screen == "guardoff") screen = "home"
+        if ((screen == "parent" || screen == "picker") && !parentOk) screen = "home"
         if (Store.inFocus) { show(if (Store.focusRunning()) "focus" else "finished"); return }
         if (screen in setOf("setup", "focus", "finished")) screen = "home"
         show(screen)
@@ -178,6 +191,11 @@ class MainActivity : Activity() {
             "questions" -> questionsScreen()
             "askq" -> askScreen()
             "program" -> programScreen()
+            "lock" -> lockSetupScreen()
+            "parent" -> parentScreen()
+            "picker" -> pickerScreen()
+            "guardoff" -> guardOffScreen()
+            "robot" -> robotScreen()
             else -> homeScreen()
         }
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -312,7 +330,9 @@ class MainActivity : Activity() {
         val c = u.col()
         val dow = today.dayOfWeek.value
         var day = Store.day(today)
-        if (!Plan.needsEntry(dow) && !day.exists) {
+        if (!Plan.needsEntry(dow) && !day.entered) {
+            day.entered = true
+            Store.saveDay(today, day)
             Plan.build(today)
             day = Store.day(today)
         }
@@ -337,6 +357,7 @@ class MainActivity : Activity() {
         }
 
         c.put(partnerStrip(), 16, u)
+        if (Store.me == "abdullah") c.put(lockCard(), 12, u)
 
         if (Plan.needsEntry(dow) && !day.entered) {
             val card = u.card(C.CARD, C.LIME)
@@ -379,10 +400,54 @@ class MainActivity : Activity() {
         if (Plan.isIlerletDay(dow) && !Store.ilerletDone(today) && now.isAfter(LocalTime.of(18, 30)) && now.isBefore(LocalTime.of(21, 20))) {
             c.put(u.button("ilerlet.com dersini başlat", C.BLUE, C.BG) { startIlerlet() }, 10, u)
         }
+        c.put(robotBanner(), 14, u)
         c.put(u.link("Ödev ekle veya konuları düzenle", C.LIME) { show("entry") }, 6, u)
         c.put(u.link("Programımı düzenle") { show("plan") }, 0, u)
+        if (Store.me == "abdullah") {
+            c.put(u.link("Veli paneli") {
+                if (Store.pin.isEmpty()) show("lock") else askPin { parentOk = true; show("parent") }
+            }, 0, u)
+        }
         c.put(u.link("Ayarlar") { show("setup") }, 0, u)
         return page(c, "home")
+    }
+
+    private fun robotBanner(): View {
+        val r = u.row()
+        r.background = u.shape(C.CARD, 16, C.LILAC, 1)
+        r.setPadding(u.dp(12), u.dp(10), u.dp(14), u.dp(10))
+        r.addView(RobotFace(this), LinearLayout.LayoutParams(u.dp(46), u.dp(46)))
+        val col = u.col()
+        col.setPadding(u.dp(12), 0, 0, 0)
+        col.addView(u.text("Program robotu", 15, C.TEXT, true))
+        col.addView(u.text("Sınavın mı var? Birlikte plan yapalım.", 12, C.LILAC))
+        r.side(col)
+        r.setOnClickListener { show("robot") }
+        u.bouncy(r)
+        return r
+    }
+
+    /** Abdullah için: kazanılmış telefon süresi ya da kilit kurulumu daveti. */
+    private fun lockCard(): View {
+        if (!Store.lockReady) {
+            val c = u.card(C.CARD, C.LINE)
+            c.put(u.text("Kilit sistemi kurulmadı", 15, C.TEXT, true), 0, u)
+            c.put(u.text("Odak sırasında diğer uygulamaları kapatır, çalıştıkça telefon süresi kazandırır. Veli kurar.", 13, C.SOFT), 4, u)
+            c.put(u.ghost("Kilit kurulumu (veli)") { show("lock") }, 10, u)
+            return c
+        }
+        val c = u.card(C.LIME, pad = 18)
+        c.put(u.text("Kazanılmış telefon süren", 13, C.BG, true), 0, u)
+        c.put(u.title(Store.balanceText(), 34).also { it.setTextColor(C.BG) }, 2, u)
+        val gu = Store.graceUntil
+        if (Store.balanceSec < 0L) {
+            c.put(u.text("eFootball ek süresinden borç. Sonraki kazancından düşülür.", 12, C.BG), 4, u)
+        } else if (gu > System.currentTimeMillis()) {
+            c.put(u.text("eFootball ek süresi: ${(gu - System.currentTimeMillis()) / 60_000L + 1} dk kaldı", 12, C.BG, true), 4, u)
+        } else {
+            c.put(u.text("Her 25 dakikalık odak ${Store.rewardPerBlock} dakika kazandırır.", 12, C.BG), 4, u)
+        }
+        return c
     }
 
     private fun partnerStrip(): View {
@@ -1235,7 +1300,18 @@ class MainActivity : Activity() {
                 show("focus", false)
             })
         }
-        ctrl.side(u.ghost("Odağı bitir") {
+        ctrl.side(u.ghost(if (Store.lockEnabled()) "Erken çık (veli)" else "Odağı bitir") {
+            if (Store.lockEnabled()) {
+                askPin {
+                    Store.inFocus = false
+                    Store.focusEnd = 0L
+                    Store.pausedRemain = 0L
+                    Store.log("Odak veli şifresiyle erken bitirildi")
+                    Net.sync()
+                    show("home")
+                }
+                return@ghost
+            }
             AlertDialog.Builder(this).setTitle("Odak bitirilsin mi?")
                 .setMessage("Bu blok tamamlanmış sayılmaz.")
                 .setPositiveButton("Bitir") { _, _ ->
@@ -1248,6 +1324,9 @@ class MainActivity : Activity() {
                 .setNegativeButton("Devam", null).show()
         }, 1f, if (together) 0 else 8, u)
         c.put(ctrl, 12, u)
+        if (Store.lockEnabled()) {
+            c.put(u.link("Veli: telefonu ekran kapanana kadar serbest bırak", C.LIME) { askPin { Auth.freePhone(this) } }, 2, u)
+        }
 
         // Çalışırken sohbet
         val chatCard = u.card()
@@ -1347,6 +1426,12 @@ class MainActivity : Activity() {
                 Store.saveDay(date, day)
             }
         }
+        if (Store.lockEnabled()) {
+            val r = Store.rewardMin(mins)
+            Store.balanceSec = Store.balanceSec + r * 60L
+            Store.log("$label bitti, +$r dk telefon süresi")
+            toast("+$r dk telefon süresi kazandın")
+        }
         Net.add("u_${Store.me}_min_" + Store.key(date), mins)
         Net.message("bitirdi: $label ($mins dk)" + (if (hard) " · zorlandı" else ""), "system")
         Store.inFocus = false
@@ -1361,6 +1446,7 @@ class MainActivity : Activity() {
     private fun programScreen(): View {
         val c = u.col()
         c.put(u.title("Haftalık program", 28), 0, u)
+        c.put(robotBanner(), 12, u)
         if (Store.school == "10b") {
             c.put(u.text("Önce o gün okulda işlenen dersin tekrarı, sonra ertesi günün hazırlığı. Ödev varsa ödev blokları önce gelir.", 13, C.MUTED), 6, u)
         } else {
@@ -1486,12 +1572,544 @@ class MainActivity : Activity() {
         return page(c)
     }
 
+    // ---------- Program robotu ----------
+
+    private val rMsgs = mutableListOf<Pair<String, String>>()
+    private var rStep = "goal"
+    private var rGoal = "sinav"
+    private val rSubjects = mutableSetOf<String>()
+    private var rDays = 3
+    private var rMinutes = 50
+    private var rTopics = ""
+    private var rPlan: List<RobotItem> = emptyList()
+    private var rBusy = false
+
+    private fun robotSay(t: String) = rMsgs.add(Pair("robot", t))
+    private fun meSay(t: String) = rMsgs.add(Pair("me", t))
+
+    private fun robotReset() {
+        rMsgs.clear()
+        rSubjects.clear()
+        rPlan = emptyList()
+        rTopics = ""
+        rStep = "goal"
+        robotSay("Merhaba ${Store.myName}! Sana bir çalışma programı hazırlayayım. Ne için plan yapalım? İstersen aşağıya kendi cümlenle de yazabilirsin.")
+    }
+
+    private fun robotScreen(): View {
+        if (rMsgs.isEmpty()) robotReset()
+        val c = u.col()
+        val head = u.row()
+        val face = RobotFace(this)
+        face.talking = rBusy
+        head.addView(face, LinearLayout.LayoutParams(u.dp(58), u.dp(58)))
+        val hc = u.col()
+        hc.setPadding(u.dp(12), 0, 0, 0)
+        hc.addView(u.title("Program robotu", 22))
+        hc.addView(u.text(if (rBusy) "düşünüyor..." else "sınav, ödev ve haftalık plan", 12, C.LILAC))
+        head.side(hc)
+        val reset = u.text("Baştan", 13, C.MUTED, true)
+        reset.setPadding(u.dp(10), u.dp(10), 0, u.dp(10))
+        reset.setOnClickListener { robotReset(); show("robot") }
+        head.addView(reset)
+        c.addView(head)
+
+        for ((i, m) in rMsgs.withIndex()) {
+            val mine = m.first == "me"
+            val bubble = u.col(0)
+            bubble.setPadding(u.dp(14), u.dp(10), u.dp(14), u.dp(10))
+            bubble.background = u.shape(if (mine) C.darkOf(Store.me) else C.CARD, 18, if (mine) 0 else C.LILAC, if (mine) 0 else 1)
+            bubble.addView(u.text(m.second, 15, C.TEXT))
+            val row = LinearLayout(this)
+            row.gravity = if (mine) Gravity.END else Gravity.START
+            row.addView(bubble, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            c.put(row, if (i == 0) 14 else 8, u)
+            if (i == rMsgs.size - 1) u.bounceIn(bubble, 120)
+        }
+
+        if (rBusy) {
+            c.put(u.text("Robot planı hazırlıyor...", 13, C.LILAC), 10, u)
+        } else {
+            c.put(robotStepView(), 12, u)
+        }
+        val v = page(c, null, robotInput())
+        return v
+    }
+
+    private fun robotStepView(): View {
+        val box = u.col()
+        when (rStep) {
+            "goal" -> box.addView(choiceRow(Robot.GOALS, { "" }, { k ->
+                rGoal = k
+                meSay(Robot.GOALS.first { it.first == k }.second)
+                rStep = "subjects"
+                robotSay(if (k == "sinav") "Hangi derslerin sınavı var? Birden fazla seçebilirsin." else "Hangi dersler olsun? Birden fazla seçebilirsin.")
+                show("robot", false)
+            }, C.LILAC, 12))
+            "subjects" -> {
+                val names = Plan.DERSLER
+                for (rowStart in names.indices step 3) {
+                    val r = u.row()
+                    for (j in rowStart until minOf(rowStart + 3, names.size)) {
+                        val d = names[j]
+                        val sel = d in rSubjects
+                        val t = u.text(Plan.short(d), 13, if (sel) C.BG else C.TEXT, true)
+                        t.gravity = Gravity.CENTER
+                        t.minHeight = u.dp(44)
+                        t.background = if (sel) u.shape(C.LILAC, 10) else u.shape(C.BG, 10, C.LINE, 1)
+                        t.setOnClickListener {
+                            if (d in rSubjects) rSubjects.remove(d) else rSubjects.add(d)
+                            show("robot", false)
+                        }
+                        r.side(t, 1f, if (j == rowStart) 0 else 6, u)
+                    }
+                    for (k in 0 until (3 - minOf(3, names.size - rowStart))) r.side(View(this), 1f, 6, u)
+                    box.put(r, if (rowStart == 0) 0 else 6, u)
+                }
+                box.put(u.button(if (rSubjects.isEmpty()) "Ders seç" else "Tamam (${rSubjects.size} ders)", if (rSubjects.isEmpty()) C.TRACK else C.LILAC, C.BG) {
+                    if (rSubjects.isEmpty()) return@button
+                    meSay(rSubjects.joinToString(", ") { Plan.short(it) })
+                    if (rGoal == "hafta") {
+                        rStep = "minutes"
+                        robotSay("Günde ne kadar çalışabilirsin?")
+                    } else {
+                        rStep = "date"
+                        robotSay(if (rGoal == "sinav") "Sınav ne zaman?" else "Kaç günde bitirelim?")
+                    }
+                    show("robot", false)
+                }, 10, u)
+            }
+            "date" -> {
+                val opts = listOf(1 to "Yarın", 2 to "2 gün", 3 to "3 gün", 4 to "4 gün", 5 to "5 gün", 7 to "1 hafta", 10 to "10 gün", 14 to "2 hafta")
+                for (rowStart in opts.indices step 4) {
+                    val part = opts.subList(rowStart, minOf(rowStart + 4, opts.size)).map { it.first.toString() to it.second }
+                    box.put(choiceRow(part, { "" }, { k ->
+                        rDays = k.toInt()
+                        val label = opts.first { it.first == rDays }.second
+                        meSay(if (rGoal == "sinav") "Sınav $label sonra" else label)
+                        rStep = "minutes"
+                        robotSay("Günde ne kadar çalışabilirsin?")
+                        show("robot", false)
+                    }, C.LILAC, 12), if (rowStart == 0) 0 else 6, u)
+                }
+            }
+            "minutes" -> box.addView(choiceRow(listOf("25", "50", "75", "100").map { it to "$it dk" }, { "" }, { k ->
+                rMinutes = k.toInt()
+                meSay("Günde $k dakika")
+                rStep = "topics"
+                robotSay("Özellikle çalışmak istediğin konular var mı? Yaz ya da geç.")
+                show("robot", false)
+            }, C.LILAC, 13))
+            "topics" -> {
+                val e = u.input("Ör. Newton yasaları, fonksiyonlar", rTopics)
+                box.addView(e)
+                val r = u.row()
+                r.side(u.button("Planı hazırla", C.LILAC, C.BG) {
+                    rTopics = e.text.toString().trim()
+                    meSay(if (rTopics.isBlank()) "Konu yok, genel plan olsun" else rTopics)
+                    robotGenerate()
+                })
+                r.side(u.ghost("Geç") {
+                    rTopics = ""
+                    meSay("Geç")
+                    robotGenerate()
+                }, 1f, 8, u)
+                box.put(r, 8, u)
+            }
+            "result" -> {
+                val byDay = rPlan.groupBy { it.date }
+                for ((date, list) in byDay) {
+                    val card = u.card(C.CARD, C.LILAC)
+                    card.put(u.text(Plan.dayName(date) + " · " + date.dayOfMonth + " " + date.month.getDisplayName(java.time.format.TextStyle.FULL, Plan.TR), 14, C.LILAC, true), 0, u)
+                    for (it in list) {
+                        card.put(u.text("· ${Plan.short(it.subj)} · ${Plan.KINDS.firstOrNull { k -> k.first == it.kind }?.second ?: it.kind} · ${it.min} dk", 14, C.TEXT), 6, u)
+                        if (it.note.isNotBlank()) card.put(u.text("  ${it.note}", 12, C.MUTED), 2, u)
+                    }
+                    box.put(card, 8, u)
+                }
+                box.put(u.button("Programa ekle (${rPlan.size} blok)", C.LILAC, C.BG) {
+                    val n = Robot.apply(rPlan)
+                    meSay("Programa ekle")
+                    robotSay("Ekledim! $n blok programında. Bugünkü bloklar Bugün ekranında, diğerleri Program sekmesinde. Başarılar!")
+                    rStep = "done"
+                    rPlan = emptyList()
+                    confetti()
+                    Net.sync()
+                    show("robot", false)
+                }, 12, u)
+                box.put(u.ghost("Baştan yap") { robotReset(); show("robot") }, 8, u)
+            }
+            "done" -> {
+                val r = u.row()
+                r.side(u.button("Bugüne git", C.TEXT, C.BG) { show("home") })
+                r.side(u.ghost("Yeni plan") { robotReset(); show("robot") }, 1f, 8, u)
+                box.addView(r)
+            }
+        }
+        return box
+    }
+
+    private fun robotInput(): View {
+        val bottom = u.col()
+        bottom.setPadding(u.dp(12), u.dp(8), u.dp(12), u.dp(8))
+        bottom.setBackgroundColor(C.BG)
+        val r = u.row()
+        val input = u.input("Robota yaz: \"Cuma fizik sınavım var\"")
+        input.maxLines = 3
+        r.side(input)
+        val b = u.button("Sor", C.LILAC, C.BG, 46) {
+            val tx = input.text.toString().trim()
+            if (tx.isNotEmpty() && !rBusy) {
+                input.setText("")
+                meSay(tx)
+                robotAsk()
+            }
+        }
+        val lp = LinearLayout.LayoutParams(u.dp(76), ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.leftMargin = u.dp(8)
+        r.addView(b, lp)
+        bottom.addView(r)
+        return bottom
+    }
+
+    /** Adımlarla toplanan bilgilerle plan yapar: önce yapay zekâ, olmazsa kurallar. */
+    private fun robotGenerate() {
+        val until = today.plusDays(rDays.toLong())
+        val summary = "Hedef: " + Robot.GOALS.first { it.first == rGoal }.second +
+            ". Dersler: " + rSubjects.joinToString(", ") { Plan.short(it) } +
+            (if (rGoal != "hafta") ". Bitiş/sınav tarihi: ${Store.key(until)} (${Plan.dayName(until)})" else ". Önümüzdeki 7 gün") +
+            ". Günde $rMinutes dakika." + (if (rTopics.isNotBlank()) " Konular: $rTopics." else "")
+        robotAsk(summary)
+    }
+
+    private fun robotAsk(extra: String? = null) {
+        val local = { 
+            if (rSubjects.isNotEmpty()) {
+                rPlan = Robot.localPlan(rGoal, rSubjects.toList(), rDays, rMinutes, rTopics)
+                robotSay("Planın hazır. Önce konuları tekrar ettim, sona doğru soru çözümü koydum. İstersen programa ekleyebilirsin.")
+                rStep = "result"
+            } else {
+                robotSay("Şu an yapay zekâya bağlanamadım. Yukarıdaki adımlarla birlikte planlayalım: önce ne için plan yapacağımızı seç.")
+                if (rStep == "result" || rStep == "done") rStep = "goal"
+            }
+        }
+        if (!Net.ready()) {
+            local()
+            show("robot", false)
+            return
+        }
+        rBusy = true
+        show("robot", false)
+        val hist = JSONArray()
+        for ((role, text) in rMsgs.takeLast(12)) hist.put(JSONObject().put("rol", if (role == "me") "ogrenci" else "robot").put("metin", text))
+        if (extra != null) hist.put(JSONObject().put("rol", "ogrenci").put("metin", extra))
+        Net.robot(hist) { r ->
+            rBusy = false
+            val plan = Robot.parseAi(r.optJSONArray("plan"))
+            val msg = r.optString("mesaj", "")
+            if (r.optBoolean("ok") && (plan.isNotEmpty() || msg.isNotBlank())) {
+                if (msg.isNotBlank()) robotSay(msg)
+                if (plan.isNotEmpty()) {
+                    rPlan = plan
+                    rStep = "result"
+                }
+            } else {
+                local()
+            }
+            if (screen == "robot") show("robot", false)
+        }
+    }
+
+    // ---------- Veli paneli ----------
+
+    private fun parentScreen(): View {
+        val c = u.col()
+        c.put(u.text("Veli paneli · son 7 gün", 13, C.MUTED), 0, u)
+        c.put(u.title("${Store.myName} nasıl gidiyor?"), 4, u)
+        val week = (6 downTo 0).map { today.minusDays(it.toLong()) }
+        val days = week.map { Store.day(it) }
+        val focusMin = days.sumOf { d -> d.blocks.filter { it.done }.sumOf { it.min } }
+        val doneB = days.sumOf { d -> d.blocks.count { it.done } }
+        val allB = days.sumOf { it.blocks.size }
+        val esc = week.sumOf { Store.escapes(it) }
+        val ilr = week.count { Store.ilerletDone(it) }
+        val ilrDays = week.count { Plan.isIlerletDay(it.dayOfWeek.value) && !it.isAfter(today) }
+
+        val g1 = u.row(); g1.side(stat("Odak süresi", "${focusMin / 60} sa ${focusMin % 60} dk")); g1.side(stat("Biten blok", "$doneB / $allB"), 1f, 10, u)
+        val g2 = u.row(); g2.side(stat("Kaçış denemesi", "$esc", esc > 0)); g2.side(stat("ilerlet.com", "$ilr / $ilrDays ders"), 1f, 10, u)
+        c.put(g1, 16, u); c.put(g2, 10, u)
+
+        val subj = mutableMapOf<String, Int>()
+        days.forEach { d -> d.blocks.filter { it.done }.forEach { subj[it.subj] = (subj[it.subj] ?: 0) + it.min } }
+        val sc = u.card()
+        sc.put(u.text("Derslere göre", 15, C.TEXT, true), 0, u)
+        if (subj.isEmpty()) sc.put(u.text("Henüz tamamlanan blok yok.", 13, C.MUTED), 8, u)
+        val maxS = maxOf(1, subj.values.maxOrNull() ?: 1)
+        for ((s, m) in subj.entries.sortedByDescending { it.value }) {
+            val r = u.row()
+            r.addView(u.text(Plan.short(s), 13), LinearLayout.LayoutParams(u.dp(90), ViewGroup.LayoutParams.WRAP_CONTENT))
+            r.side(u.bar(m.toFloat() / maxS, C.BLUE))
+            r.addView(u.text("  $m dk", 12, C.MUTED))
+            sc.put(r, 10, u)
+        }
+        c.put(sc, 12, u)
+
+        c.put(u.text("Ayarlar", 15, C.TEXT, true), 20, u)
+        c.put(u.ghost("Bonus süre ver (+15 dk)") {
+            Store.balanceSec = Store.balanceSec + 15 * 60L; Store.log("Veli 15 dk bonus verdi"); toast("+15 dk eklendi")
+        }, 8, u)
+        c.put(u.ghost("Telefonu ekran kapanana kadar serbest bırak") { Auth.freePhone(this) }, 8, u)
+        c.put(u.ghost("Bugünkü programı düzenle") { show("plan") }, 8, u)
+        c.put(u.ghost(if (Store.bioOn) "Parmak izi girişi: açık (kapat)" else "Parmak izi girişi: kapalı (aç)") {
+            if (Store.bioOn) {
+                Store.bioOn = false
+                show("parent")
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Parmak izi girişi")
+                    .setMessage("Android hangi parmağın okutulduğunu uygulamaya söylemez. Bu telefonda kayıtlı her parmak izi veli girişini açar.\n\nAbdullah'ın parmak izi bu telefonda kayıtlıysa onu Ayarlar > Güvenlik > Parmak izleri bölümünden silmeden bunu açma. Şifre her zaman çalışmaya devam eder.")
+                    .setPositiveButton("Anladım, aç") { _, _ -> Store.bioOn = true; Store.log("Parmak izi girişi açıldı"); show("parent") }
+                    .setNegativeButton("Vazgeç", null)
+                    .show()
+            }
+        }, 8, u)
+        c.put(u.ghost("Eğlence uygulamalarını seç (${Store.funApps.size})") { pickerMode = "fun"; show("picker") }, 8, u)
+        c.put(u.ghost("Odakta izinli ek uygulamalar (${Store.extraAllowed.size})") { pickerMode = "allow"; show("picker") }, 8, u)
+        c.put(u.ghost("Ödül oranı: 25 dk = ${Store.rewardPerBlock} dk") {
+            Store.rewardPerBlock = when (Store.rewardPerBlock) { 5 -> 10; 10 -> 15; else -> 5 }
+            show("parent")
+        }, 8, u)
+        c.put(u.ghost("Ayarları 10 dakika aç") {
+            Store.settingsUntil = System.currentTimeMillis() + 10 * 60_000L; toast("Ayarlar 10 dakika açık")
+        }, 8, u)
+        c.put(u.ghost("Ödevleri yönet (${Store.homeworks().size})") { manageHomework() }, 8, u)
+        c.put(u.ghost("Veli şifresini değiştir") { changePin() }, 8, u)
+
+        c.put(u.text("Son olaylar", 15, C.TEXT, true), 20, u)
+        val logs = Store.logs().take(25)
+        if (logs.isEmpty()) c.put(u.text("Henüz kayıt yok.", 13, C.MUTED), 6, u)
+        for ((t, x) in logs) {
+            val r = u.row()
+            r.addView(u.text(t, 12, C.MUTED), LinearLayout.LayoutParams(u.dp(86), ViewGroup.LayoutParams.WRAP_CONTENT))
+            r.side(u.text(x, 13, C.SOFT))
+            c.put(r, 6, u)
+        }
+        c.put(u.link("Paneli kapat") { parentOk = false; show("home") }, 12, u)
+        return page(c)
+    }
+
+    private fun stat(label: String, value: String, warn: Boolean = false): View {
+        val c = u.card()
+        c.put(u.text(label, 12, C.MUTED), 0, u)
+        c.put(u.text(value, 20, if (warn) C.ORANGE else C.TEXT, true), 4, u)
+        return c
+    }
+
+    private fun manageHomework() {
+        val list = Store.homeworks()
+        if (list.isEmpty()) { toast("Kayıtlı ödev yok"); return }
+        val labels = list.map { "${Plan.short(it.subj)} · ${it.desc.ifBlank { "ödev" }} (${it.blocksLeft} blok)" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Silmek istediğin ödeve dokun")
+            .setItems(labels) { _, which ->
+                val l = Store.homeworks()
+                if (which in l.indices) {
+                    Store.log("Veli ödevi sildi: ${Plan.short(l[which].subj)}")
+                    l.removeAt(which)
+                    Store.saveHomeworks(l)
+                    if (Store.day(today).entered) Plan.build(today)
+                }
+                show("parent")
+            }
+            .setNegativeButton("Kapat", null)
+            .show()
+    }
+
+    private fun changePin() {
+        val e = u.input("Yeni şifre (en az 4 rakam)", numeric = true)
+        val box = u.col(20); box.addView(e)
+        AlertDialog.Builder(this).setTitle("Yeni veli şifresi").setView(box)
+            .setPositiveButton("Kaydet") { _, _ ->
+                val p = e.text.toString()
+                if (p.length >= 4) { Store.pin = p; toast("Şifre değişti") } else toast("En az 4 rakam olmalı")
+            }
+            .setNegativeButton("Vazgeç", null).show()
+    }
+
+    // ---------- Uygulama seçici ----------
+
+    private fun pickerScreen(): View {
+        val c = u.col()
+        val fun_ = pickerMode == "fun"
+        c.put(u.title(if (fun_) "Eğlence uygulamaları" else "Odakta izinli uygulamalar", 24), 0, u)
+        c.put(u.text(
+            if (fun_) "Seçilen uygulamalar sadece kazanılmış süreyle açılır. Oyunları ve sosyal medyayı seç."
+            else "Seçilen uygulamalar odak sırasında da açık kalır (ör. ilerlet.com uygulaması, sözlük).",
+            13, C.MUTED), 6, u)
+        val pm = packageManager
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(i, 0)
+            .map { Pair(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
+            .filter { it.first != packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase(Plan.TR) }
+        val current = if (fun_) Store.funApps else Store.extraAllowed
+        val boxes = mutableListOf<Pair<String, CheckBox>>()
+        for ((pkg, label) in apps) {
+            val cb = CheckBox(this)
+            cb.text = label
+            cb.setTextColor(C.TEXT)
+            cb.textSize = 15f
+            cb.isChecked = pkg in current
+            cb.minHeight = u.dp(48)
+            cb.buttonTintList = android.content.res.ColorStateList.valueOf(C.LIME)
+            boxes.add(Pair(pkg, cb))
+            c.put(cb, 2, u)
+        }
+        c.put(u.button("Kaydet", C.LIME, C.BG) {
+            val sel = boxes.filter { it.second.isChecked }.map { it.first }.toSet()
+            if (fun_) Store.funApps = sel else Store.extraAllowed = sel
+            Store.log(if (fun_) "Eğlence uygulamaları güncellendi (${sel.size})" else "İzinli uygulamalar güncellendi (${sel.size})")
+            show(if (Store.lockReady) "parent" else "lock")
+        }, 16, u)
+        return page(c)
+    }
+
+    // ---------- Kurulum ----------
+
+    private fun adminOn(): Boolean {
+        val dpm = getSystemService(DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        return dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))
+    }
+
+    private fun batteryOk(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun notifOk(): Boolean =
+        Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    private fun lockSetupScreen(): View {
+        val c = u.col()
+        c.put(u.title("Kilit kurulumu", 28), 0, u)
+        c.put(u.text("Bu adımları veli yapmalı. Hepsi bir kere yapılır.", 14, C.MUTED), 6, u)
+
+        // 1. Veli şifresi
+        val s1 = step(1, "Veli şifresi", Store.pin.isNotEmpty())
+        if (Store.pin.isEmpty()) {
+            val p1 = u.input("Şifre (en az 4 rakam)", numeric = true)
+            val p2 = u.input("Şifre tekrar", numeric = true)
+            s1.put(p1, 10, u); s1.put(p2, 8, u)
+            s1.put(u.ghost("Şifreyi kaydet") {
+                val a = p1.text.toString(); val b = p2.text.toString()
+                when {
+                    a.length < 4 -> toast("En az 4 rakam olmalı")
+                    a != b -> toast("Şifreler aynı değil")
+                    else -> { Store.pin = a; show("lock") }
+                }
+            }, 10, u)
+        }
+        c.put(s1, 16, u)
+
+        // 2. Erişilebilirlik
+        val on = GuardService.isOn(this)
+        val s2 = step(2, "Odak korumasını aç", on)
+        if (!on) {
+            s2.put(u.text("Açılan ekranda Yüklü uygulamalar > Odak'a gir ve aç.\n\nSeçenek gri ve açılmıyorsa: Ayarlar > Uygulamalar > Odak > sağ üstteki üç nokta > Kısıtlanmış ayarlara izin ver. Sonra tekrar dene.", 13, C.SOFT), 8, u)
+            s2.put(u.ghost("Erişilebilirlik ayarlarını aç") {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }, 10, u)
+            s2.put(u.ghost("Odak uygulama bilgisini aç") {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }, 8, u)
+        }
+        c.put(s2, 12, u)
+
+        // 3. Cihaz yöneticisi
+        val ad = adminOn()
+        val s3 = step(3, "Silinmeye karşı koru", ad)
+        if (!ad) {
+            s3.put(u.text("Odak veli izni olmadan silinemesin diye cihaz yöneticisi olarak etkinleştir.", 13, C.SOFT), 8, u)
+            s3.put(u.ghost("Cihaz yöneticisini etkinleştir") {
+                val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this, AdminReceiver::class.java))
+                i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Odak'ın veli izni olmadan silinmesini engeller.")
+                startActivity(i)
+            }, 10, u)
+        }
+        c.put(s3, 12, u)
+
+        // 4. Bildirim ve pil
+        val ok4 = notifOk() && batteryOk()
+        val s4 = step(4, "Bildirimler ve pil ayarı", ok4)
+        if (!ok4) {
+            s4.put(u.text("Samsung pil tasarrufu Odak'ı kapatmasın diye bu iki izni ver.", 13, C.SOFT), 8, u)
+            if (!notifOk()) s4.put(u.ghost("Bildirim izni ver") {
+                if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+            }, 10, u)
+            if (!batteryOk()) s4.put(u.ghost("Pil kısıtlamasını kaldır") {
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                } catch (e: Exception) {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }, 8, u)
+        }
+        c.put(s4, 12, u)
+
+        // 5. Eğlence uygulamaları
+        val n = Store.funApps.size
+        val s5 = step(5, "Eğlence uygulamalarını seç", n > 0)
+        s5.put(u.text(if (n > 0) "$n uygulama seçildi. Bunlar sadece kazanılmış süreyle açılır." else "Oyunları ve sosyal medyayı seç. Bunlar sadece kazanılmış süreyle açılır.", 13, C.SOFT), 8, u)
+        s5.put(u.ghost(if (n > 0) "Seçimi değiştir" else "Uygulamaları seç") { pickerMode = "fun"; show("picker") }, 10, u)
+        c.put(s5, 12, u)
+
+        val ready = Store.pin.isNotEmpty() && on && ad
+        c.put(u.button(if (ready) "Kurulumu bitir" else "Önce 1, 2 ve 3. adımları tamamla", if (ready) C.LIME else C.TRACK, if (ready) C.BG else C.MUTED) {
+            if (ready) {
+                Store.lockReady = true
+                Store.balanceSec = Store.balanceSec + 15 * 60L
+                Store.log("Kilit kurulumu tamamlandı")
+                show("home")
+            }
+        }, 20, u)
+        c.put(u.link("Şimdilik geç") { show("home") }, 6, u)
+        return page(c)
+    }
+
+    private fun step(n: Int, title: String, done: Boolean): LinearLayout {
+        val card = u.card(C.CARD, if (done) C.LIME else 0)
+        val r = u.row()
+        r.side(u.text("$n. $title", 16, C.TEXT, true))
+        r.addView(u.text(if (done) "Tamam" else "Bekliyor", 13, if (done) C.LIME else C.MUTED, true))
+        card.addView(r)
+        return card
+    }
+
+    private fun guardOffScreen(): View {
+        if (Store.guardOffAt == 0L) {
+            Store.guardOffAt = System.currentTimeMillis()
+            Store.log("Koruma kapalı bulundu")
+        }
+        val c = u.col()
+        c.put(u.space(40), 0, u)
+        c.put(u.title("Odak koruması kapalı", 28), 0, u)
+        c.put(u.text("Program ve ödüller koruma açıkken çalışır. Bu durum veli panelinde görünür.", 15, C.SOFT), 10, u)
+        c.put(u.button("Korumayı aç", C.LIME, C.BG) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }, 24, u)
+        return page(c)
+    }
+
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when (screen) {
             "focus", "finished", "home" -> moveTaskToBack(true)
             "setup" -> if (Store.setupDone) { sMe = null; show("home") } else moveTaskToBack(true)
             "askq" -> show("questions")
+            "picker" -> show(if (Store.lockReady) "parent" else "lock")
             else -> show("home")
         }
     }

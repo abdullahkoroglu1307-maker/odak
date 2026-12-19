@@ -229,4 +229,89 @@ object Store {
     fun setIlerletDone(d: LocalDate) = p.edit().putBoolean("ilr_" + key(d), true).apply()
 
     fun newId(): String = System.currentTimeMillis().toString(36)
+
+    // ---------- Kilit sistemi (sadece Abdullah'ın telefonunda) ----------
+
+    /** Veli kilit kurulumunu bitirdi mi. */
+    var lockReady: Boolean
+        get() = p.getBoolean("lockReady", false)
+        set(v) = p.edit().putBoolean("lockReady", v).apply()
+
+    fun lockEnabled(): Boolean = me == "abdullah" && lockReady
+
+    /** Odak sürerken telefon kilitli mi. */
+    fun lockActive(): Boolean = lockEnabled() && focusRunning()
+
+    var pin: String
+        get() = s("pin")
+        set(v) = putS("pin", v)
+
+    /** Kazanılmış telefon süresi (saniye). eFootball ek süresinde eksiye düşebilir. */
+    var balanceSec: Long
+        get() = p.getLong("bal", 0L)
+        set(v) = p.edit().putLong("bal", if (v < -3600L) -3600L else v).apply()
+
+    fun balanceText(): String {
+        val m = balanceSec / 60L
+        return if (balanceSec < 0L) "−${-m} dk" else "$m dk"
+    }
+
+    var rewardPerBlock: Int
+        get() = p.getInt("reward", 10)
+        set(v) = p.edit().putInt("reward", v).apply()
+
+    /** 25 dakikalık odak için ödül oranı, uzun bloklarda orantılı. */
+    fun rewardMin(mins: Long): Long = maxOf(1L, rewardPerBlock * mins / 25L)
+
+    var funApps: Set<String>
+        get() = HashSet<String>(p.getStringSet("fun", null) ?: emptySet<String>())
+        set(v) = p.edit().putStringSet("fun", HashSet<String>(v)).apply()
+    var extraAllowed: Set<String>
+        get() = HashSet<String>(p.getStringSet("allow", null) ?: emptySet<String>())
+        set(v) = p.edit().putStringSet("allow", HashSet<String>(v)).apply()
+    var settingsUntil: Long
+        get() = p.getLong("setUntil", 0L)
+        set(v) = p.edit().putLong("setUntil", v).apply()
+    var graceUntil: Long
+        get() = p.getLong("graceUntil", 0L)
+        set(v) = p.edit().putLong("graceUntil", v).apply()
+    var graceUsed: Boolean
+        get() = p.getBoolean("graceUsed", false)
+        set(v) = p.edit().putBoolean("graceUsed", v).apply()
+    var bioOn: Boolean
+        get() = p.getBoolean("bio", false)
+        set(v) = p.edit().putBoolean("bio", v).apply()
+
+    /** Veli serbest modu: ekran kapanana kadar kilit yok. En fazla 2 saat. */
+    var parentFree: Boolean
+        get() = p.getBoolean("pfree", false) && System.currentTimeMillis() - parentFreeAt < 2 * 3600_000L
+        set(v) = p.edit().putBoolean("pfree", v).apply()
+    var parentFreeAt: Long
+        get() = p.getLong("pfreeAt", 0L)
+        set(v) = p.edit().putLong("pfreeAt", v).apply()
+    var guardOffAt: Long
+        get() = p.getLong("guardOff", 0L)
+        set(v) = p.edit().putLong("guardOff", v).apply()
+
+    fun escapes(d: LocalDate): Int = p.getInt("esc_" + key(d), 0)
+    fun addEscape(d: LocalDate) = p.edit().putInt("esc_" + key(d), escapes(d) + 1).apply()
+
+    /** Veli panelindeki olay kaydı. */
+    fun log(text: String) {
+        val arr = try { JSONArray(s("log", "[]")) } catch (e: Exception) { JSONArray() }
+        val out = JSONArray()
+        out.put(JSONObject().put("t", java.time.LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))).put("x", text))
+        for (i in 0 until minOf(arr.length(), 79)) out.put(arr.get(i))
+        putS("log", out.toString())
+    }
+
+    fun logs(): List<Pair<String, String>> {
+        val arr = try { JSONArray(s("log", "[]")) } catch (e: Exception) { JSONArray() }
+        val out = mutableListOf<Pair<String, String>>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            out.add(Pair(o.optString("t"), o.optString("x")))
+        }
+        return out
+    }
 }

@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.admin.DeviceAdminReceiver
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -150,5 +151,17 @@ class CheckJob : JobService() {
                 null
             }
         }
+    }
+}
+
+/** Cihaz yöneticisi: Abdullah'ın telefonunda uygulamanın şifresiz silinmesini engeller. */
+class AdminReceiver : DeviceAdminReceiver() {
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        return "Odak'ı kapatmak için veli izni gerekir."
+    }
+
+    override fun onDisabled(context: Context, intent: Intent) {
+        Store.init(context)
+        Store.log("Cihaz yöneticisi kapatıldı")
     }
 }

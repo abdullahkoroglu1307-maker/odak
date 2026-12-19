@@ -12,6 +12,14 @@
  */
 const ODA_KODU = 'BURAYI-DEGISTIR';
 
+/**
+ * Program robotu için yapay zekâ (isteğe bağlı).
+ * Proje Ayarları (çark) > Komut dosyası özellikleri > "Özellik ekle":
+ *   Ad: GEMINI_KEY   Değer: Gemini API anahtarın
+ * Anahtar yoksa robot, uygulamanın içindeki kurallarla plan yapar.
+ */
+const GEMINI_MODEL = 'gemini-3.8-flash';
+
 const KEEP_DAYS = 30;
 const MAX_MSGS = 300;
 
@@ -30,6 +38,10 @@ function doPost(e) {
   try {
     const props = PropertiesService.getScriptProperties();
     if (body.act === 'img') return json({ ok: true, img: questionImage(body.id) });
+    if (body.act === 'robot') {
+      lock.releaseLock();
+      return json(robot(body.history || [], body.ctx || {}));
+    }
 
     const ops = body.ops || [];
     for (const op of ops) apply(props, op, me);
@@ -38,7 +50,7 @@ function doPost(e) {
     const all = props.getProperties();
     const state = {};
     for (const k in all) {
-      if (k === 'SHEET_ID' || k === 'SEQ') continue;
+      if (/^[A-Z_]+$/.test(k)) continue; // gizli ayarlar (anahtarlar) telefonlara gitmez
       try { state[k] = JSON.parse(all[k]); } catch (err) {}
     }
     return json({
@@ -93,6 +105,49 @@ function prune(props) {
     const m = k.match(/_(\d{4}-\d{2}-\d{2})$/);
     if (m && m[1] < limit) props.deleteProperty(k);
   }
+}
+
+// ---------- Program robotu ----------
+
+function robot(history, ctx) {
+  const key = PropertiesService.getScriptProperties().getProperty('GEMINI_KEY');
+  if (!key) return { ok: false, error: 'no-ai' };
+  const talk = history.map(function (m) { return (m.rol === 'robot' ? 'Robot: ' : 'Öğrenci: ') + m.metin; }).join('\n');
+  const prompt = [
+    'Sen 10. sınıf bir öğrenciye ders çalışma programı hazırlayan, kısa ve sıcak konuşan bir robotsun.',
+    'Türkçe yaz. Öğrencinin bilgileri ve önümüzdeki 7 günün okul programı (JSON):',
+    JSON.stringify(ctx),
+    'Kurallar: Blokları 25 dakika (gerekirse 10-50) yap. Önce konu tekrarı, sınava yaklaştıkça soru çözümü, sınavdan önceki gün kısa genel tekrar.',
+    'Hafta içi ilerlet dersi olan günlerde (19:00-21:20) en fazla 3 blok koy. Okulda o gün işlenen dersi o akşam tekrar etmeyi tercih et.',
+    'Bir günde en fazla 6 blok olsun. Tarihler bugünden itibaren en fazla 30 gün sonrası olabilir.',
+    'Bilgi eksikse plan yapmadan önce kısa bir soru sor ve plan alanını boş dizi bırak.',
+    'Sadece şu JSON biçiminde cevap ver:',
+    '{"mesaj":"öğrenciye kısa açıklama","plan":[{"tarih":"YYYY-MM-DD","ders":"Matematik","tur":"tekrar|soru|hazirlik|serbest","dakika":25,"not":"kısa ne yapılacak"}]}',
+    'Dersler şunlardan biri olmalı: ' + (ctx.dersler || []).join(', '),
+    'Konuşma:',
+    talk
+  ].join('\n');
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + GEMINI_MODEL + ':generateContent?key=' + key;
+  const payload = {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.4 }
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', payload: JSON.stringify(payload), muteHttpExceptions: true });
+      const code = res.getResponseCode();
+      if (code === 429 || code === 503) { Utilities.sleep(1500 * (attempt + 1)); continue; }
+      if (code !== 200) return { ok: false, error: 'ai-' + code };
+      const data = JSON.parse(res.getContentText());
+      const text = data.candidates[0].content.parts.map(function (p) { return p.text || ''; }).join('');
+      const out = JSON.parse(text.replace(/^```json|```$/g, '').trim());
+      return { ok: true, mesaj: String(out.mesaj || ''), plan: Array.isArray(out.plan) ? out.plan : [] };
+    } catch (err) {
+      if (attempt === 2) return { ok: false, error: 'ai-parse' };
+      Utilities.sleep(1000);
+    }
+  }
+  return { ok: false, error: 'ai-busy' };
 }
 
 // ---------- Tablo ----------
