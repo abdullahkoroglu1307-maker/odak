@@ -98,6 +98,17 @@ object Net {
             Store.saveQueue(rest)
         }
         Store.srv = resp.optJSONObject("state") ?: JSONObject()
+        // Abdullah bilgisayarda çalıştıysa telefon süresi kazansın
+        if (Store.lockEnabled()) {
+            val pcMin = Store.srvLong("u_abdullah_pcmin")
+            val applied = Store.pcMinApplied
+            if (applied >= 0L && pcMin > applied) {
+                val r = Store.rewardMin(pcMin - applied)
+                Store.balanceSec = Store.balanceSec + r * 60L
+                Store.log("Bilgisayarda ${pcMin - applied} dk çalıştı, +$r dk telefon süresi")
+            }
+            if (pcMin != applied) Store.pcMinApplied = pcMin
+        }
         val newMsgs = resp.optJSONArray("msgs") ?: JSONArray()
         if (newMsgs.length() > 0) {
             val all = Store.msgs

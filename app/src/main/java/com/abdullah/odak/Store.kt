@@ -241,6 +241,10 @@ object Store {
     // ---------- Kilit sistemi (sadece Abdullah'ın telefonunda) ----------
 
     /** Veli kilit kurulumunu bitirdi mi. */
+    var pcMinApplied: Long
+        get() = p.getLong("pcMinApplied", -1L)
+        set(v) = p.edit().putLong("pcMinApplied", v).apply()
+
     var lockReady: Boolean
         get() = p.getBoolean("lockReady", false)
         set(v) = p.edit().putBoolean("lockReady", v).apply()

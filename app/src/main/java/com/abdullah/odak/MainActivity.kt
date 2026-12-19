@@ -350,6 +350,19 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Partnerin odak durumu: bilgisayarda odaktaysa onu, değilse telefondakini döner. */
+    private fun partnerFocusObj(p: JSONObject?): JSONObject? {
+        val pcs = Store.srvStr("u_${Store.partner}_pcfocus")
+        if (pcs.isNotBlank()) {
+            try {
+                val o = JSONObject(pcs)
+                if (o.optBoolean("on") && o.optLong("end") > Store.now()) return o
+            } catch (e: Exception) {
+            }
+        }
+        return p?.optJSONObject("focus")
+    }
+
     private fun minutesOn(who: String, d: LocalDate): Long = Store.srvLong("u_${who}_min_" + Store.key(d))
 
     private fun togetherStreak(): Int {
@@ -525,7 +538,7 @@ class MainActivity : Activity() {
         val seen = Store.srvLong("u_${Store.partner}_seen")
         val online = seen > 0L && System.currentTimeMillis() - seen < 3 * 60_000L
         val name = Store.partnerName
-        val f = p?.optJSONObject("focus")
+        val f = partnerFocusObj(p)
         val line1 = if (f != null && f.optBoolean("on") && f.optLong("end") > Store.now()) {
             "$name şu an odakta: ${f.optString("subj")} · ${mmss(f.optLong("end") - Store.now())} kaldı"
         } else if (online) "$name çevrimiçi" else "$name şu an çevrimdışı"
@@ -1494,7 +1507,7 @@ class MainActivity : Activity() {
 
     private fun partnerFocusText(): String {
         val p = partnerToday()
-        val f = p?.optJSONObject("focus")
+        val f = partnerFocusObj(p)
         return if (f != null && f.optBoolean("on") && f.optLong("end") > Store.now()) "${Store.partnerName}: ${f.optString("subj")} çalışıyor"
         else if (isOnline()) "${Store.partnerName} çevrimiçi" else "${Store.partnerName} şu an çevrimdışı"
     }
