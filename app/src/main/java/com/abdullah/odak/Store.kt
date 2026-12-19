@@ -57,6 +57,7 @@ class Day(
 /** Bu telefondaki veriler. Ortak veriler Net üzerinden sunucuya gider. */
 object Store {
     private lateinit var p: SharedPreferences
+    const val DEFAULT_URL = "https://script.google.com/macros/s/AKfycbyBwu5QpVMKxFG1qXXYPRXz0-R7NkOSYuNEhhWPahe12PekePkDFUtYq5Y0m9PW-tc/exec"
     private val dayFmt: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
     fun init(c: Context) {
@@ -69,7 +70,64 @@ object Store {
     fun parse(s: String): LocalDate = LocalDate.parse(s, dayFmt)
 
     private fun s(k: String, d: String = ""): String = p.getString(k, d) ?: d
-    private fun putS(k: String, v: String) = p.edit().putString(k, v).apply()
+    private fun putS(k: String, v: String) {
+        p.edit().putString(k, v).apply()
+        share(k, "s", v)
+    }
+
+    // ---------- Kişisel verilerin sunucuyla eşitlenmesi (telefon ve bilgisayar aynı veriyi görür) ----------
+
+    private val SHARE_KEYS = setOf("hw", "carry", "hard", "bal", "reward", "pin", "log", "school")
+    private val SHARE_PREFIX = listOf("day_", "last_", "ilr_", "esc_")
+
+    fun isShared(k: String): Boolean = k in SHARE_KEYS || SHARE_PREFIX.any { k.startsWith(it) }
+    fun remote(k: String): String = "u_${me}_$k"
+
+    private fun share(k: String, y: String, v: String) {
+        if (isShared(k) && setupDone) {
+            Net.enqueue(JSONObject().put("t", "set").put("k", remote(k)).put("y", y).put("v", v))
+        }
+    }
+
+    private fun shareAdd(k: String, y: String, d: Long) {
+        if (isShared(k) && setupDone && d != 0L) {
+            Net.enqueue(JSONObject().put("t", "add").put("k", remote(k)).put("y", y).put("v", d))
+        }
+    }
+
+    /** Sunucudan gelen değeri kuyruğa eklemeden yazar. */
+    fun rawPut(k: String, y: String, v: String) {
+        val e = p.edit()
+        try {
+            when (y) {
+                "i" -> e.putInt(k, v.toDouble().toInt())
+                "l" -> e.putLong(k, v.toDouble().toLong())
+                "b" -> e.putBoolean(k, v == "true")
+                else -> e.putString(k, v)
+            }
+            e.apply()
+        } catch (ex: Exception) {
+        }
+    }
+
+    /** Eşitleme açılınca bu telefondaki kişisel verilerin hepsini bir kez sunucuya yollar. */
+    var uploadedAll: Boolean
+        get() = p.getBoolean("uploadedAll", false)
+        set(v) = p.edit().putBoolean("uploadedAll", v).apply()
+
+    fun uploadAll() {
+        for ((k, v) in p.all) {
+            if (!isShared(k) || v == null) continue
+            val y = when (v) {
+                is Int -> "i"
+                is Long -> "l"
+                is Boolean -> "b"
+                is String -> "s"
+                else -> continue
+            }
+            Net.enqueue(JSONObject().put("t", "set").put("k", remote(k)).put("y", y).put("v", v.toString()))
+        }
+    }
 
     // Profil
     var setupDone: Boolean
@@ -94,7 +152,7 @@ object Store {
 
     // Sunucu
     var url: String
-        get() = s("url")
+        get() = s("url", DEFAULT_URL)
         set(v) = putS("url", v)
     var code: String
         get() = s("code")
@@ -234,7 +292,10 @@ object Store {
     fun setLastTopic(subj: String, t: String) = putS("last_$subj", t)
 
     fun ilerletDone(d: LocalDate): Boolean = p.getBoolean("ilr_" + key(d), false)
-    fun setIlerletDone(d: LocalDate) = p.edit().putBoolean("ilr_" + key(d), true).apply()
+    fun setIlerletDone(d: LocalDate) {
+        p.edit().putBoolean("ilr_" + key(d), true).apply()
+        share("ilr_" + key(d), "b", "true")
+    }
 
     fun newId(): String = System.currentTimeMillis().toString(36)
 
@@ -261,7 +322,12 @@ object Store {
     /** Kazanılmış telefon süresi (saniye). eFootball ek süresinde eksiye düşebilir. */
     var balanceSec: Long
         get() = p.getLong("bal", 0L)
-        set(v) = p.edit().putLong("bal", if (v < -3600L) -3600L else v).apply()
+        set(v) {
+            val nv = if (v < -3600L) -3600L else v
+            val d = nv - p.getLong("bal", 0L)
+            p.edit().putLong("bal", nv).apply()
+            shareAdd("bal", "l", d)
+        }
 
     fun balanceText(): String {
         val m = balanceSec / 60L
@@ -270,7 +336,10 @@ object Store {
 
     var rewardPerBlock: Int
         get() = p.getInt("reward", 10)
-        set(v) = p.edit().putInt("reward", v).apply()
+        set(v) {
+            p.edit().putInt("reward", v).apply()
+            share("reward", "i", v.toString())
+        }
 
     /** 25 dakikalık odak için ödül oranı, uzun bloklarda orantılı. */
     fun rewardMin(mins: Long): Long = maxOf(1L, rewardPerBlock * mins / 25L)
@@ -306,7 +375,10 @@ object Store {
         set(v) = p.edit().putLong("guardOff", v).apply()
 
     fun escapes(d: LocalDate): Int = p.getInt("esc_" + key(d), 0)
-    fun addEscape(d: LocalDate) = p.edit().putInt("esc_" + key(d), escapes(d) + 1).apply()
+    fun addEscape(d: LocalDate) {
+        p.edit().putInt("esc_" + key(d), escapes(d) + 1).apply()
+        shareAdd("esc_" + key(d), "i", 1L)
+    }
 
     /** Veli panelindeki olay kaydı. */
     fun log(text: String) {

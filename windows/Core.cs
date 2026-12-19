@@ -17,7 +17,8 @@ public static class Store
 
     // Ayarlar
     public static string Me = "";
-    public static string Url = "";
+    public const string DefaultUrl = "https://script.google.com/macros/s/AKfycbyBwu5QpVMKxFG1qXXYPRXz0-R7NkOSYuNEhhWPahe12PekePkDFUtYq5Y0m9PW-tc/exec";
+    public static string Url = DefaultUrl;
     public static string Code = "";
     public static bool LockOn;
     public static string Pin = "";
@@ -40,13 +41,18 @@ public static class Store
     public static string FocusSubj = "";
     public static string FocusTopic = "";
     public static bool FocusTogether;
+    public static string FocusKind = "blok";
+    public static int FocusIdx = -1;
+    public static string FocusDate = "";
 
     public static bool Ready => Me.Length > 0 && Url.Length > 0 && Code.Length > 0;
     public static string Partner => Me == "abdullah" ? "cemre" : "abdullah";
     public static string NameOf(string id) => id == "abdullah" ? "Abdullah" : id == "cemre" ? "Cemre" : id;
     public static string MyName => NameOf(Me);
     public static string PartnerName => NameOf(Partner);
-    public static bool LockEnabled => Me == "abdullah" && LockOn && Pin.Length > 0;
+    /// <summary>Veli şifresi telefonla ortak (telefondaki kilit kurulumunda belirlenir).</summary>
+    public static string ParentPin => Str($"u_{Me}_pin").Length > 0 ? Str($"u_{Me}_pin") : Pin;
+    public static bool LockEnabled => Me == "abdullah" && LockOn && ParentPin.Length > 0;
     public static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + Offset;
     public static bool FocusRunning() => InFocus && FocusEnd > Now();
 
@@ -59,7 +65,8 @@ public static class Store
             {
                 var c = JsonNode.Parse(File.ReadAllText(ConfigFile))!.AsObject();
                 Me = (string)c["me"] ?? "";
-                Url = (string)c["url"] ?? "";
+                Url = (string)c["url"] ?? DefaultUrl;
+                if (Url.Length == 0) Url = DefaultUrl;
                 Code = (string)c["code"] ?? "";
                 LockOn = (bool?)c["lock"] ?? false;
                 Pin = (string)c["pin"] ?? "";
@@ -144,16 +151,55 @@ public static class Store
         Save();
     }
 
-    public static void Set(string k, string v)
+    public static void Set(string k, string v) => SetTyped(k, "s", v);
+
+    public static void SetTyped(string k, string y, string v)
     {
-        lock (Lk) state[k] = new JsonObject { ["y"] = "s", ["v"] = v };
-        Enqueue(new JsonObject { ["t"] = "set", ["k"] = k, ["y"] = "s", ["v"] = v });
+        lock (Lk) state[k] = new JsonObject { ["y"] = y, ["v"] = v };
+        Enqueue(new JsonObject { ["t"] = "set", ["k"] = k, ["y"] = y, ["v"] = v });
     }
 
-    public static void Add(string k, long v)
+    public static void Add(string k, long v) => AddTyped(k, "l", v);
+
+    public static void AddTyped(string k, string y, long v)
     {
-        lock (Lk) state[k] = new JsonObject { ["y"] = "l", ["v"] = (Long(k) + v).ToString(CultureInfo.InvariantCulture) };
-        Enqueue(new JsonObject { ["t"] = "add", ["k"] = k, ["y"] = "l", ["v"] = v });
+        if (v == 0) return;
+        var nv = (Long(k) + v).ToString(CultureInfo.InvariantCulture);
+        lock (Lk) state[k] = new JsonObject { ["y"] = y, ["v"] = nv };
+        Enqueue(new JsonObject { ["t"] = "add", ["k"] = k, ["y"] = y, ["v"] = v });
+    }
+
+    /// <summary>Soru gönderme / cevaplama gibi diğer işlemler.</summary>
+    public static void Op(JsonObject op) => Enqueue(op);
+
+    static JsonArray qs = new();
+
+    public static List<JsonObject> Questions()
+    {
+        lock (Lk) return qs.Select(q => q!.AsObject()).ToList();
+    }
+
+    public static void MarkAnswered(long id, string answer)
+    {
+        lock (Lk)
+            foreach (var q in qs)
+                if ((long?)q!["id"] == id) q["answer"] = answer;
+    }
+
+    /// <summary>Tek seferlik istek (robot, soru resmi).</summary>
+    public static async Task<JsonObject> CallAsync(JsonObject body)
+    {
+        try
+        {
+            body["key"] = Code;
+            body["me"] = Me;
+            var text = await PostAsync(Url, body.ToJsonString());
+            return JsonNode.Parse(text)!.AsObject();
+        }
+        catch (Exception ex)
+        {
+            return new JsonObject { ["ok"] = false, ["error"] = ex.Message };
+        }
     }
 
     public static void Message(string text, string kind = "text")
@@ -199,6 +245,20 @@ public static class Store
                 for (int i = sent.Count; i < queue.Count; i++) rest.Add(queue[i]!.DeepClone());
                 queue = rest;
                 state = resp["state"]?.AsObject()?.DeepClone().AsObject() ?? new JsonObject();
+                qs = resp["qs"]?.AsArray()?.DeepClone().AsArray() ?? new JsonArray();
+                // Henüz gönderilmemiş değişiklikleri tekrar uygula
+                foreach (var op in queue)
+                {
+                    var k = (string)op!["k"];
+                    if (k == null) continue;
+                    if ((string)op["t"] == "set") state[k] = new JsonObject { ["y"] = (string)op["y"] ?? "s", ["v"] = (string)op["v"] ?? "" };
+                    else if ((string)op["t"] == "add")
+                    {
+                        var cur = double.TryParse((string)state[k]?["v"] ?? "0", NumberStyles.Any, CultureInfo.InvariantCulture, out var dd) ? (long)dd : 0;
+                        var add = double.TryParse(op["v"]!.ToJsonString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var av) ? (long)av : 0;
+                        state[k] = new JsonObject { ["y"] = (string)op["y"] ?? "l", ["v"] = (cur + add).ToString(CultureInfo.InvariantCulture) };
+                    }
+                }
                 var keep = new JsonArray();
                 foreach (var m in msgs) if ((long?)m!["id"] != long.MaxValue) keep.Add(m.DeepClone());
                 foreach (var m in resp["msgs"]?.AsArray() ?? new JsonArray())

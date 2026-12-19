@@ -73,8 +73,43 @@ object Net {
         message(text, "escape")
     }
 
+    /** Sunucudaki kendi verilerini (u_<ben>_...) telefona yazar. Bekleyen değişiklikler korunur. */
+    private fun applyMine(srv: JSONObject) {
+        val prefix = "u_${Store.me}_"
+        val pendingSet = HashSet<String>()
+        val pendingAdd = HashMap<String, Long>()
+        synchronized(lock) {
+            val q = Store.queue()
+            for (i in 0 until q.length()) {
+                val o = q.getJSONObject(i)
+                val k = o.optString("k")
+                if (!k.startsWith(prefix)) continue
+                val lk = k.removePrefix(prefix)
+                if (o.optString("t") == "set") pendingSet.add(lk)
+                if (o.optString("t") == "add") pendingAdd[lk] = (pendingAdd[lk] ?: 0L) + o.optLong("v")
+            }
+        }
+        val keys = srv.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (!k.startsWith(prefix)) continue
+            val lk = k.removePrefix(prefix)
+            if (!Store.isShared(lk) || lk in pendingSet) continue
+            val o = srv.optJSONObject(k) ?: continue
+            val y = o.optString("y", "s")
+            val v = o.optString("v")
+            val add = pendingAdd[lk]
+            if (add != null) Store.rawPut(lk, y, ((v.toDoubleOrNull() ?: 0.0).toLong() + add).toString())
+            else Store.rawPut(lk, y, v)
+        }
+    }
+
     private fun syncInner(): Boolean {
         if (!ready()) return false
+        if (!Store.uploadedAll && Store.setupDone) {
+            Store.uploadAll()
+            Store.uploadedAll = true
+        }
         val sent: JSONArray
         synchronized(lock) { sent = Store.queue() }
         val ops = JSONArray()
@@ -98,17 +133,7 @@ object Net {
             Store.saveQueue(rest)
         }
         Store.srv = resp.optJSONObject("state") ?: JSONObject()
-        // Abdullah bilgisayarda çalıştıysa telefon süresi kazansın
-        if (Store.lockEnabled()) {
-            val pcMin = Store.srvLong("u_abdullah_pcmin")
-            val applied = Store.pcMinApplied
-            if (applied >= 0L && pcMin > applied) {
-                val r = Store.rewardMin(pcMin - applied)
-                Store.balanceSec = Store.balanceSec + r * 60L
-                Store.log("Bilgisayarda ${pcMin - applied} dk çalıştı, +$r dk telefon süresi")
-            }
-            if (pcMin != applied) Store.pcMinApplied = pcMin
-        }
+        applyMine(Store.srv)
         val newMsgs = resp.optJSONArray("msgs") ?: JSONArray()
         if (newMsgs.length() > 0) {
             val all = Store.msgs
