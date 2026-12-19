@@ -23,6 +23,17 @@ import java.time.ZoneId
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         Store.init(context)
+        if (intent.action == ACTION_SHARED) {
+            val id = intent.getStringExtra("id") ?: ""
+            val soon = intent.getBooleanExtra("soon", false)
+            val p = Shared.find(id)
+            if (p != null && p.status == "onay") {
+                val label = Plan.short(p.subj) + (if (p.topic.isNotBlank()) " · " + p.topic else "")
+                if (soon) notify(context, 26, "5 dakika sonra ortak periyot", "$label, saat ${p.time}. Hazırlan!", "together")
+                else notify(context, 27, "Ortak periyot başladı", "$label. Birlikte ekranından başlat ya da katıl.", "together")
+            }
+            return
+        }
         if (intent.action == ACTION_POLL || intent.action == ACTION_ESCAPE) {
             val pending = goAsync()
             val action = intent.action
@@ -61,6 +72,7 @@ class ReminderReceiver : BroadcastReceiver() {
         const val ACTION_ILERLET = "com.abdullah.odak.ILERLET"
         const val ACTION_POLL = "com.abdullah.odak.POLL"
         const val ACTION_ESCAPE = "com.abdullah.odak.ESCAPE"
+        const val ACTION_SHARED = "com.abdullah.odak.SHARED"
 
         fun schedule(ctx: Context) {
             set(ctx, ACTION_PLAN, 10, LocalTime.of(16, 55))
@@ -178,6 +190,8 @@ class CheckJob : JobService() {
                     "start" -> start = m.optString("text")
                     "escape" -> esc = m.optString("text")
                     "nudge" -> five = true
+                    "propose" -> ReminderReceiver.notify(ctx, 24, "${Store.partnerName} ortak periyot önerdi", m.optString("text") + ". Onaylamak için dokun.", "together")
+                    "plan" -> ReminderReceiver.notify(ctx, 25, "Ortak periyot", Store.partnerName + " " + m.optString("text"), "together")
                 }
             }
             Store.notifiedMsgId = maxId
@@ -186,16 +200,18 @@ class CheckJob : JobService() {
             if (start.isNotBlank()) ReminderReceiver.notify(ctx, 21, "$p çalışmaya başladı", "$p $start. Sen de çalış!", "together")
             if (esc.isNotBlank()) ReminderReceiver.notify(ctx, 22, "$p odaktan kaçtı", "$p $esc. Bir mesajla geri çağır.", "chat")
             if (five) ReminderReceiver.notify(ctx, 23, "$p sana beşlik çaktı", "Hadi, birlikte devam!", "chat")
+            Shared.scheduleAlarms(ctx)
         }
 
-        class Room(val start: Long, val end: Long, val by: String, val min: Int)
+        class Room(val start: Long, val end: Long, val by: String, val min: Int, val subj: String, val topic: String, val plan: String)
 
         fun roomInfo(): Room? {
             val s = Store.srvStr("room")
             if (s.isBlank()) return null
             return try {
                 val o = org.json.JSONObject(s)
-                Room(o.optLong("start"), o.optLong("end"), o.optString("by"), o.optInt("min", 25))
+                Room(o.optLong("start"), o.optLong("end"), o.optString("by"), o.optInt("min", 25),
+                    o.optString("subj"), o.optString("topic"), o.optString("plan"))
             } catch (e: Exception) {
                 null
             }
@@ -212,5 +228,89 @@ class AdminReceiver : DeviceAdminReceiver() {
     override fun onDisabled(context: Context, intent: Intent) {
         Store.init(context)
         Store.log("Cihaz yöneticisi kapatıldı")
+    }
+}
+
+/** Ortak periyot: biri önerir, diğeri onaylarsa o saatte aynı ders ve konuya birlikte çalışılır. */
+class SharedPlan(
+    val id: String, val by: String, val date: String, val time: String, val min: Int,
+    val subj: String, val topic: String, val status: String
+) {
+    val key: String get() = "ortak_${id}_$date"
+
+    fun startMs(): Long = try {
+        java.time.LocalDateTime.of(java.time.LocalDate.parse(date), java.time.LocalTime.parse(time))
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    } catch (e: Exception) {
+        0L
+    }
+
+    fun endMs(): Long = startMs() + min * 60_000L
+
+    fun toJson(): org.json.JSONObject = org.json.JSONObject()
+        .put("id", id).put("by", by).put("date", date).put("time", time).put("min", min)
+        .put("subj", subj).put("topic", topic).put("status", status)
+
+    fun with(status: String) = SharedPlan(id, by, date, time, min, subj, topic, status)
+}
+
+object Shared {
+    fun all(): List<SharedPlan> {
+        val out = mutableListOf<SharedPlan>()
+        val srv = Store.srv
+        val keys = srv.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (!k.startsWith("ortak_")) continue
+            try {
+                val o = org.json.JSONObject(srv.optJSONObject(k)?.optString("v") ?: continue)
+                out.add(
+                    SharedPlan(
+                        o.optString("id"), o.optString("by"), o.optString("date"), o.optString("time"),
+                        o.optInt("min", 25), o.optString("subj"), o.optString("topic"), o.optString("status", "bekliyor")
+                    )
+                )
+            } catch (e: Exception) {
+            }
+        }
+        return out.sortedBy { it.startMs() }
+    }
+
+    /** Henüz bitmemiş, reddedilmemiş periyotlar. */
+    fun upcoming(): List<SharedPlan> {
+        val now = System.currentTimeMillis()
+        return all().filter { it.status != "red" && it.endMs() > now }
+    }
+
+    fun find(id: String): SharedPlan? = all().firstOrNull { it.id == id }
+
+    /** Sunucuya yazar ve ekranda hemen görünsün diye yerel kopyayı da günceller. */
+    fun save(p: SharedPlan) {
+        Net.set(p.key, p.toJson().toString())
+        val srv = Store.srv
+        srv.put(p.key, org.json.JSONObject().put("y", "s").put("v", p.toJson().toString()))
+        Store.srv = srv
+    }
+
+    /** Onaylı periyotlar için 5 dk önce ve başlangıçta hatırlatma kurar. */
+    fun scheduleAlarms(ctx: android.content.Context) {
+        val am = ctx.getSystemService(android.content.Context.ALARM_SERVICE) as android.app.AlarmManager
+        val now = System.currentTimeMillis()
+        for (p in all()) {
+            if (p.status != "onay") continue
+            val start = p.startMs()
+            if (start <= now || start - now > 3 * 86400_000L) continue
+            val base = (p.id.hashCode() and 0x0FFFFFFF) * 2
+            for ((soon, at) in listOf(true to start - 5 * 60_000L, false to start)) {
+                if (at <= now) continue
+                val i = android.content.Intent(ctx, ReminderReceiver::class.java)
+                    .setAction(ReminderReceiver.ACTION_SHARED).putExtra("id", p.id).putExtra("soon", soon)
+                val pi = android.app.PendingIntent.getBroadcast(
+                    ctx, base + (if (soon) 0 else 1), i,
+                    android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, at, pi)
+            }
+        }
     }
 }

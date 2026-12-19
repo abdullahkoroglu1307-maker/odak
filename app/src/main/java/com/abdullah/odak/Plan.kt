@@ -179,6 +179,7 @@ object Plan {
             "eksik" -> "$s · eksik kapatma"
             "zor" -> "$s · zorlanılan konu"
             "serbest" -> "$s · çalışma"
+            "ortak" -> if (b.note.isNotBlank()) "$s · ${b.note}" else "$s · ortak çalışma"
             else -> s
         }
     }
@@ -200,6 +201,7 @@ object Plan {
         "eksik", "zor" -> if (b.note.isNotBlank()) b.note else "${b.min} dk odak"
         "mini" -> "Kelime ve kısa tekrar"
         "serbest" -> "${b.min} dk odak"
+        "ortak" -> "Ortak periyot · ${b.min} dk"
         else -> "${b.min} dk odak"
     }
 

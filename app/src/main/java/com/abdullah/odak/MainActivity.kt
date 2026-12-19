@@ -135,6 +135,7 @@ class MainActivity : Activity() {
 
     private fun onSynced() {
         checkNudge()
+        Shared.scheduleAlarms(this)
         when (screen) {
             "chat" -> fillChat()
             "focus" -> {
@@ -170,6 +171,7 @@ class MainActivity : Activity() {
             when (o.optString("kind")) {
                 "start" -> liveBanner("${Store.partnerName} ${o.optString("text")}. Sen de çalış!", C.of(Store.partner))
                 "escape" -> liveBanner("${Store.partnerName} ${o.optString("text")}.", C.ORANGE)
+                "propose", "plan" -> liveBanner("${Store.partnerName} ${o.optString("text")}", C.LILAC)
             }
         }
         Store.notifiedMsgId = maxId
@@ -254,6 +256,7 @@ class MainActivity : Activity() {
             "picker" -> pickerScreen()
             "guardoff" -> guardOffScreen()
             "robot" -> robotScreen()
+            "propose" -> proposeScreen()
             else -> homeScreen()
         }
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -416,6 +419,14 @@ class MainActivity : Activity() {
 
         c.put(partnerStrip(), 16, u)
         if (Store.me == "abdullah") c.put(lockCard(), 12, u)
+        val todayPlans = Shared.upcoming().filter { it.date == Store.key(today) && it.status != "red" }
+        for (p in todayPlans) {
+            val pc = u.card(C.CARD, C.LILAC)
+            pc.put(u.text(if (p.status == "onay") "Bugün ${p.time} ortak periyot" else "Bugün ${p.time} ortak periyot önerisi", 14, C.LILAC, true), 0, u)
+            pc.put(u.text(planWhat(p) + " · ${p.min} dk", 14, C.TEXT), 4, u)
+            pc.setOnClickListener { show("together") }
+            c.put(pc, 10, u)
+        }
 
         if (Plan.needsEntry(dow) && !day.entered) {
             val card = u.card(C.CARD, C.LIME)
@@ -566,6 +577,7 @@ class MainActivity : Activity() {
         if (room != null && room.end > now) {
             card.put(u.title("Birlikte odaktasınız", 20), 4, u)
             card.put(u.text("${mmss(room.end - now)} kaldı · ${Store.nameOf(room.by)} başlattı", 14, C.SOFT), 4, u)
+            if (room.subj.isNotBlank()) card.put(u.text("Ortak konu: ${Plan.short(room.subj)}" + (if (room.topic.isNotBlank()) " · ${room.topic}" else ""), 14, C.LILAC, true), 4, u)
             if (!Store.focusRunning()) card.put(u.button("Odağa katıl", C.LIME, C.BG) { joinRoom(room.end) }, 12, u)
             else card.put(u.button("Odak ekranına dön", C.TEXT, C.BG) { show("focus") }, 12, u)
         } else if (room != null && room.end + 5 * 60_000L > now) {
@@ -582,6 +594,7 @@ class MainActivity : Activity() {
             card.put(r, 12, u)
         }
         c.put(card, 16, u)
+        c.put(sharedPlansCard(room), 12, u)
 
         // Ortak hedef
         val goalRaw = Store.srvLong("goal_week")
@@ -683,10 +696,182 @@ class MainActivity : Activity() {
         return t
     }
 
+    // ---------- Ortak periyotlar ----------
+
+    private fun planLabel(p: SharedPlan): String {
+        val d = try { LocalDate.parse(p.date) } catch (e: Exception) { today }
+        val dayTxt = when (d) {
+            today -> "Bugün"
+            today.plusDays(1) -> "Yarın"
+            else -> Plan.dayName(d)
+        }
+        return "$dayTxt ${p.time} · ${p.min} dk"
+    }
+
+    private fun planWhat(p: SharedPlan): String = Plan.short(p.subj) + if (p.topic.isNotBlank()) " · ${p.topic}" else ""
+
+    private fun sharedPlansCard(room: CheckJob.Companion.Room?): View {
+        val card = u.card(C.CARD, C.LILAC)
+        val top = u.row()
+        top.side(u.text("Ortak periyotlar", 15, C.TEXT, true))
+        card.addView(top)
+        val plans = Shared.upcoming().filter { it.status == "bekliyor" || it.status == "onay" }
+        if (plans.isEmpty()) {
+            card.put(u.text("Bir gün ve saat öner. ${Store.partnerName} onaylarsa o saatte aynı ders ve konuya birlikte çalışırsınız.", 13, C.SOFT), 6, u)
+        }
+        val now = System.currentTimeMillis()
+        for (p in plans) {
+            val box = u.card(C.BG, if (p.status == "onay") C.LILAC else C.LINE, 12)
+            val r = u.row()
+            r.side(u.text(planLabel(p), 14, C.TEXT, true))
+            val st = when {
+                p.status == "onay" -> "onaylandı"
+                p.by == Store.me -> "${Store.partnerName} onayı bekleniyor"
+                else -> "onayın bekleniyor"
+            }
+            r.addView(u.text(st, 11, if (p.status == "onay") C.LILAC else C.MUTED, true))
+            box.addView(r)
+            box.put(u.text(planWhat(p) + "  ·  öneren: ${Store.nameOf(p.by)}", 13, C.SOFT), 4, u)
+            if (p.status == "bekliyor" && p.by == Store.partner) {
+                val br = u.row()
+                br.side(u.button("Onayla", C.LILAC, C.BG, 44) {
+                    Shared.save(p.with("onay"))
+                    Net.message("ortak periyodu onayladı: ${planLabel(p)}, ${planWhat(p)}", "plan")
+                    Net.sync()
+                    Shared.scheduleAlarms(this)
+                    confetti()
+                    show("together", false)
+                })
+                br.side(u.ghost("Reddet") {
+                    Shared.save(p.with("red"))
+                    Net.message("ortak periyodu reddetti: ${planLabel(p)}", "plan")
+                    Net.sync()
+                    show("together", false)
+                }, 1f, 8, u)
+                box.put(br, 10, u)
+            } else if (p.status == "bekliyor" && p.by == Store.me) {
+                box.put(u.link("Öneriyi geri çek", C.MUTED) {
+                    Shared.save(p.with("red"))
+                    Net.sync()
+                    show("together", false)
+                }, 2, u)
+            } else if (p.status == "onay" && now >= p.startMs() - 10 * 60_000L) {
+                val r0 = room
+                val roomActive = r0 != null && r0.end > Store.now()
+                if (r0 != null && roomActive && r0.plan == p.id) {
+                    val endAt = r0.end
+                    if (!Store.focusRunning()) box.put(u.button("Katıl", C.LILAC, C.BG, 46) { joinRoom(endAt) }, 10, u)
+                } else if (!roomActive) {
+                    box.put(u.button("Ortak periyodu başlat", C.LILAC, C.BG, 46) { startPlanRoom(p) }, 10, u)
+                }
+            } else if (p.status == "onay") {
+                val mins = (p.startMs() - now) / 60_000L
+                box.put(u.text(if (mins < 120) "Başlamasına $mins dk var" else "Zamanı gelince ikinize de hatırlatma gelecek", 12, C.MUTED), 6, u)
+            }
+            card.put(box, 8, u)
+        }
+        card.put(u.button("Ortak periyot öner", C.LILAC, C.BG) {
+            pDay = 0; pTopic = ""; pSubj = 0; pMin = "25"; pTime = defaultTime()
+            show("propose")
+        }, 10, u)
+        return card
+    }
+
+    private var pDay = 0
+    private var pTime = "19:00"
+    private var pMin = "25"
+    private var pSubj = 0
+    private var pTopic = ""
+
+    private fun defaultTime(): String {
+        val t = LocalTime.now().plusMinutes(30)
+        val m = if (t.minute < 30) 30 else 0
+        val hh = if (t.minute < 30) t.hour else (t.hour + 1) % 24
+        return String.format(Plan.TR, "%02d:%02d", hh, m)
+    }
+
+    private fun proposeScreen(): View {
+        val c = u.col()
+        val head = u.row()
+        head.addView(RobotFace(this), LinearLayout.LayoutParams(u.dp(48), u.dp(48)))
+        val hc = u.col()
+        hc.setPadding(u.dp(12), 0, 0, 0)
+        hc.addView(u.title("Ortak periyot öner", 22))
+        hc.addView(u.text("${Store.partnerName} onaylarsa o saatte birlikte aynı konuya çalışırsınız.", 12, C.LILAC))
+        head.side(hc)
+        c.addView(head)
+
+        val subj = Spinner(this)
+        subj.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Plan.DERSLER.map { Plan.short(it) })
+        subj.setSelection(pSubj)
+        val topic = u.input("Konu (ör. Newton'un hareket yasaları)", pTopic)
+        fun keep() {
+            pSubj = subj.selectedItemPosition
+            pTopic = topic.text.toString()
+        }
+
+        c.put(u.text("Gün", 13, C.MUTED, true), 18, u)
+        val days = (0 until 7).map { today.plusDays(it.toLong()) }
+        val dayOpts = days.mapIndexed { i, d -> i.toString() to (when (i) { 0 -> "Bugün"; 1 -> "Yarın"; else -> Plan.dayName(d).take(3) }) }
+        c.put(choiceRow(dayOpts.subList(0, 4), { pDay.toString() }, { keep(); pDay = it.toInt(); show("propose", false) }, C.LILAC, 12), 6, u)
+        c.put(choiceRow(dayOpts.subList(4, 7), { pDay.toString() }, { keep(); pDay = it.toInt(); show("propose", false) }, C.LILAC, 12), 6, u)
+
+        c.put(u.text("Saat", 13, C.MUTED, true), 16, u)
+        c.put(u.button(pTime + "  ·  değiştir", C.CARD, C.TEXT) {
+            keep()
+            val parts = pTime.split(":")
+            android.app.TimePickerDialog(this, { _, hh, mm ->
+                pTime = String.format(Plan.TR, "%02d:%02d", hh, mm)
+                show("propose", false)
+            }, parts[0].toIntOrNull() ?: 19, parts.getOrNull(1)?.toIntOrNull() ?: 0, true).show()
+        }, 6, u)
+
+        c.put(u.text("Süre", 13, C.MUTED, true), 16, u)
+        c.put(choiceRow(listOf("25", "40", "50").map { it to "$it dk" }, { pMin }, { pMin = it }, C.LILAC), 6, u)
+
+        c.put(u.text("Ders ve konu", 13, C.MUTED, true), 16, u)
+        subj.background = u.shape(C.CARD, 10, C.LINE, 1)
+        c.put(subj, 6, u)
+        c.put(topic, 8, u)
+
+        c.put(u.button("Öneriyi gönder", C.LILAC, C.BG) {
+            keep()
+            val p = SharedPlan(Store.newId(), Store.me, Store.key(days[pDay]), pTime, pMin.toInt(), Plan.DERSLER[pSubj], pTopic.trim(), "bekliyor")
+            if (p.endMs() <= System.currentTimeMillis()) {
+                toast("Bu saat geçti, daha ileri bir saat seç")
+            } else {
+                Shared.save(p)
+                Net.message("ortak periyot önerdi: ${planLabel(p)}, ${planWhat(p)}", "propose")
+                Net.sync()
+                toast("Öneri gönderildi")
+                show("together")
+            }
+        }, 22, u)
+        c.put(u.link("Vazgeç") { show("together") }, 4, u)
+        return page(c)
+    }
+
+    /** Odayı sunucuya yazar ve yerel kopyayı hemen günceller. */
+    private fun setRoom(o: JSONObject) {
+        Net.set("room", o.toString())
+        val srv = Store.srv
+        srv.put("room", JSONObject().put("y", "s").put("v", o.toString()))
+        Store.srv = srv
+    }
+
+    private fun startPlanRoom(p: SharedPlan) {
+        val now = Store.now()
+        val end = now + p.min * 60_000L
+        setRoom(JSONObject().put("start", now).put("end", end).put("by", Store.me).put("min", p.min)
+            .put("subj", p.subj).put("topic", p.topic).put("plan", p.id))
+        Net.message("ortak periyodu başlattı: ${Plan.short(p.subj)}" + (if (p.topic.isNotBlank()) " · ${p.topic}" else "") + ", katıl", "start")
+        joinRoom(end, false)
+    }
+
     private fun startRoom(min: Int) {
         val now = Store.now()
         val end = now + min * 60_000L
-        Net.set("room", JSONObject().put("start", now).put("end", end).put("by", Store.me).put("min", min).toString())
+        setRoom(JSONObject().put("start", now).put("end", end).put("by", Store.me).put("min", min))
         Net.message("ortak odak başlattı ($min dk), seni bekliyor", "start")
         joinRoom(end, false)
     }
@@ -694,7 +879,19 @@ class MainActivity : Activity() {
     private fun joinRoom(end: Long, announce: Boolean = true) {
         if (announce) Net.message("ortak odağa katıldı", "start")
         val day = Store.day(today)
-        val idx = day.blocks.indexOfFirst { !it.done }
+        val room = CheckJob.roomInfo()
+        var idx = day.blocks.indexOfFirst { !it.done }
+        if (room != null && room.subj.isNotBlank()) {
+            // Ortak periyot: ikisi de aynı ders ve konuya çalışır
+            val tag = "veli-ortak-" + room.plan.ifBlank { room.start.toString() }
+            idx = day.blocks.indexOfFirst { it.hw == tag }
+            if (idx < 0) {
+                val at = day.blocks.indexOfFirst { !it.done }.let { if (it < 0) day.blocks.size else it }
+                day.blocks.add(at, Block(room.subj, "ortak", room.min, hw = tag, note = room.topic))
+                Store.saveDay(today, day)
+                idx = at
+            }
+        }
         Store.focusIdx = idx
         Store.focusDate = Store.key(today)
         Store.focusKind = "oda"
@@ -797,10 +994,11 @@ class MainActivity : Activity() {
             val time = Instant.ofEpochMilli(o.optLong("ts")).atZone(ZoneId.systemDefault()).format(fmt)
             val fresh = id > shownMsgId && shownMsgId != Long.MAX_VALUE
             if (id != Long.MAX_VALUE && id > maxId) maxId = id
-            if (kind == "system" || kind == "nudge" || kind == "start" || kind == "escape") {
+            if (kind == "system" || kind == "nudge" || kind == "start" || kind == "escape" || kind == "propose" || kind == "plan") {
                 val col = when (kind) {
                     "nudge", "start" -> C.of(from)
                     "escape" -> C.ORANGE
+                    "propose", "plan" -> C.LILAC
                     else -> C.MUTED
                 }
                 val t = u.text("${Store.nameOf(from)} ${o.optString("text")} · $time", 12, col, kind != "system")
@@ -2183,6 +2381,7 @@ class MainActivity : Activity() {
             "focus", "finished", "home" -> moveTaskToBack(true)
             "setup" -> if (Store.setupDone) { sMe = null; show("home") } else moveTaskToBack(true)
             "askq" -> show("questions")
+            "propose" -> show("together")
             "picker" -> show(if (Store.lockReady) "parent" else "lock")
             else -> show("home")
         }
